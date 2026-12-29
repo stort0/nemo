@@ -1,0 +1,96 @@
+cmake_minimum_required(VERSION 3.24)
+project(nemo LANGUAGES CXX CUDA)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CUDA_STANDARD 20)
+set(CMAKE_CUDA_ARCHITECTURES 120a)
+
+find_package(CUDAToolkit REQUIRED)
+
+set(BASALT_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/basalt"
+    CACHE PATH "basalt source dir")
+if(NOT EXISTS "${BASALT_SOURCE_DIR}/CMakeLists.txt")
+  message(FATAL_ERROR "basalt submodule missing at ${BASALT_SOURCE_DIR}")
+endif()
+
+# Local performance/numerics patches on the pinned basalt submodule.
+# Applied idempotently at configure time: reverse-check detects an already-patched tree.
+set(BASALT_PATCH "${CMAKE_CURRENT_SOURCE_DIR}/third_party/basalt-changes.patch")
+if(NOT EXISTS "${BASALT_PATCH}")
+  message(FATAL_ERROR "missing basalt patch: ${BASALT_PATCH}")
+endif()
+find_program(BASALT_GIT_EXECUTABLE git)
+if(NOT BASALT_GIT_EXECUTABLE)
+  message(FATAL_ERROR "git is required to apply ${BASALT_PATCH} to the basalt submodule")
+endif()
+execute_process(
+  COMMAND "${BASALT_GIT_EXECUTABLE}" apply --reverse --check "${BASALT_PATCH}"
+  WORKING_DIRECTORY "${BASALT_SOURCE_DIR}"
+  RESULT_VARIABLE BASALT_PATCH_APPLIED
+  OUTPUT_QUIET ERROR_QUIET)
+if(NOT BASALT_PATCH_APPLIED EQUAL 0)
+  execute_process(
+    COMMAND "${BASALT_GIT_EXECUTABLE}" apply --check "${BASALT_PATCH}"
+    WORKING_DIRECTORY "${BASALT_SOURCE_DIR}"
+    RESULT_VARIABLE BASALT_PATCH_CHECK
+    OUTPUT_QUIET ERROR_QUIET)
+  if(NOT BASALT_PATCH_CHECK EQUAL 0)
+    message(FATAL_ERROR "cannot apply ${BASALT_PATCH} to ${BASALT_SOURCE_DIR}; "
+                        "the basalt submodule is dirty or not at the pinned commit")
+  endif()
+  execute_process(
+    COMMAND "${BASALT_GIT_EXECUTABLE}" apply "${BASALT_PATCH}"
+    WORKING_DIRECTORY "${BASALT_SOURCE_DIR}"
+    RESULT_VARIABLE BASALT_PATCH_RESULT)
+  if(NOT BASALT_PATCH_RESULT EQUAL 0)
+    message(FATAL_ERROR "failed to apply ${BASALT_PATCH} to ${BASALT_SOURCE_DIR}")
+  endif()
+  message(STATUS "basalt: applied ${BASALT_PATCH}")
+else()
+  message(STATUS "basalt: patch already applied")
+endif()
+
+if(NOT DEFINED BASALT_MODELS)
+  set(BASALT_MODELS "mistral5" CACHE STRING "Basalt models to build")
+endif()
+set(BASALT_PYTHON_ENV OFF CACHE BOOL "Do not build Basalt's server Python environment" FORCE)
+set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+
+option(NEMO_CUTLASS_KERNEL_NAMES "Append 'cutlass' to CUDA kernel names (ptxas heuristic)" ON)
+if(NOT NEMO_CUTLASS_KERNEL_NAMES)
+  add_compile_definitions(NEMO_CUTLASS_KERNEL_NAMES=0)
+endif()
+
+add_subdirectory("${BASALT_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/basalt" EXCLUDE_FROM_ALL)
+
+find_package(Threads REQUIRED)
+add_library(nemo_core STATIC src/gguf.cpp src/draft.cpp src/model.cpp src/nemo_ops.cu)
+target_include_directories(nemo_core PUBLIC
+  ${BASALT_SOURCE_DIR}/include
+  ${BASALT_SOURCE_DIR}/src
+  ${BASALT_SOURCE_DIR}/src/program/tokenizer
+  src
+  ${CUDAToolkit_INCLUDE_DIRS})
+target_compile_options(nemo_core PUBLIC -O3 -g -mavx2 -mfma)
+target_link_libraries(nemo_core PUBLIC
+  mistral5_kernels
+  kernels
+  kernels_cpu
+  ggml_quants
+  tokenizer
+  platform
+  CUDA::cudart
+  CUDA::cuda_driver
+  Threads::Threads
+)
+
+add_executable(nemo src/main.cpp)
+target_compile_features(nemo PRIVATE cxx_std_23)
+target_link_libraries(nemo PRIVATE nemo_core)
+set_property(TARGET nemo PROPERTY BUILD_RPATH /opt/cuda/lib64)
+
+add_executable(nemo-bench src/bench.cpp)
+target_compile_features(nemo-bench PRIVATE cxx_std_23)
+target_link_libraries(nemo-bench PRIVATE nemo_core)
+set_property(TARGET nemo-bench PROPERTY BUILD_RPATH /opt/cuda/lib64)
