@@ -78,12 +78,13 @@ int run_chat_mode(nemo::Engine& eng, int max_new, int spec_drafts, const nemo::S
         const double tps = st.decode_ms > 0 ? dec_tok / (st.decode_ms / 1000.0) : 0.0;
         std::fprintf(stderr,
                      "[nemo] prompt=%lld tok in %.1f ms (%.1f t/s) | gen=%lld tok in %.1f ms (%.1f t/s) | "
-                     "rounds=%lld drafted=%lld accepted=%lld (%.1f%%)\n",
+                     "rounds=%lld drafted=%lld accepted=%lld (%.1f%%) cached=%lld\n",
                      (long long) st.prompt_tokens, st.prompt_ms,
                      st.prompt_ms > 0 ? st.prompt_tokens / (st.prompt_ms / 1000.0) : 0.0,
                      (long long) st.generated, st.decode_ms, tps,
                      (long long) st.rounds, (long long) st.drafted, (long long) st.accepted,
-                     st.drafted ? 100.0 * (double) st.accepted / (double) st.drafted : 0.0);
+                     st.drafted ? 100.0 * (double) st.accepted / (double) st.drafted : 0.0,
+                     (long long) st.cached_tokens);
     };
 
     auto run_turn = [&](const std::string& user_text, bool print_newline) -> bool {

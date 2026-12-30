@@ -892,6 +892,97 @@ bool Model::reset_state(std::string& err) {
     }
 }
 
+bool Model::save_prefix_state(int64_t pos, std::string& err) {
+    try {
+        const size_t gdp_bytes = (size_t) n_gdp * 24 * 64 * 128 * 4;
+        const size_t conv_bytes = (size_t) n_gdp * 3 * 16896 * 4;
+        prefix_gdp_state_.resize(gdp_bytes);
+        prefix_gdp_conv_.resize(conv_bytes);
+        if (gdp_bytes)
+            CUDA_CHECK(cudaMemcpy(prefix_gdp_state_.data(), gdp_state, gdp_bytes, cudaMemcpyDeviceToHost));
+        if (conv_bytes)
+            CUDA_CHECK(cudaMemcpy(prefix_gdp_conv_.data(), gdp_conv, conv_bytes, cudaMemcpyDeviceToHost));
+        prefix_layers_.resize(layers.size());
+        for (size_t i = 0; i < layers.size(); ++i) {
+            const Layer& L = layers[i];
+            if (!L.is_moe) continue;
+            SavedLayerCache& s = prefix_layers_[i];
+            s.spare_vram_slot = L.spare_vram_slot;
+            s.host_slot = L.host_slot;
+            s.vram_slot = L.vram_slot;
+            s.blob_table_host = L.blob_table_host;
+            s.use_count = L.use_count;
+            s.last_use = L.last_use;
+        }
+        prefix_pos_ = pos;
+        prefix_state_valid_ = true;
+        swap_log_.clear();
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
+bool Model::restore_prefix_state(int64_t pos, std::string& err) {
+    try {
+        if (!prefix_state_valid_ || prefix_pos_ != pos)
+            throw std::runtime_error("prompt prefix state is not available at this position");
+        cudaStream_t st = stream;
+        // The side stream may still hold expert-swap copies from the previous request; finish them before
+        // reversing swaps in place.
+        CUDA_CHECK(cudaStreamSynchronize(copy_stream));
+        for (auto it = swap_log_.rbegin(); it != swap_log_.rend(); ++it) {
+            const SwapEvent& ev = *it;
+            if (ev.layer < 0 || ev.layer >= (int) layers.size()) continue;
+            Layer& L = layers[(size_t) ev.layer];
+            uint8_t* hp = L.host_base + (size_t) ev.hslot * L.host_stride;
+            uint8_t* vp = L.vram_base + (size_t) ev.vslot * L.vram_stride;
+            uint8_t* sp = L.vram_base + (size_t) ev.spare * L.vram_stride;
+            // Pre-event: expert e at host hslot, victim at VRAM vslot, spare at spare.
+            // Post-event: expert e at VRAM spare, victim at host hslot, vslot free.
+            CUDA_CHECK(cudaMemcpyAsync(vp, hp, (size_t) L.blob_size, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(hp, sp, (size_t) L.blob_size, cudaMemcpyDeviceToHost, st));
+        }
+        for (size_t i = 0; i < layers.size(); ++i) {
+            Layer& L = layers[i];
+            if (!L.is_moe) continue;
+            const SavedLayerCache& s = prefix_layers_[i];
+            L.spare_vram_slot = s.spare_vram_slot;
+            L.host_slot = s.host_slot;
+            L.vram_slot = s.vram_slot;
+            L.blob_table_host = s.blob_table_host;
+            L.use_count = s.use_count;
+            L.last_use = s.last_use;
+            std::memcpy(L.blob_table_pinned, L.blob_table_host.data(),
+                        L.blob_table_host.size() * sizeof(uint64_t));
+            CUDA_CHECK(cudaMemcpyAsync(L.blob_table_dev, L.blob_table_pinned,
+                                       L.blob_table_host.size() * sizeof(uint64_t),
+                                       cudaMemcpyHostToDevice, st));
+        }
+        const size_t gdp_bytes = prefix_gdp_state_.size();
+        const size_t conv_bytes = prefix_gdp_conv_.size();
+        if (gdp_bytes)
+            CUDA_CHECK(cudaMemcpyAsync(gdp_state, prefix_gdp_state_.data(), gdp_bytes, cudaMemcpyHostToDevice, st));
+        if (conv_bytes)
+            CUDA_CHECK(cudaMemcpyAsync(gdp_conv, prefix_gdp_conv_.data(), conv_bytes, cudaMemcpyHostToDevice, st));
+        pos = prefix_pos_;
+        verify_rows = 0;
+        swap_log_.clear();
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
+void Model::clear_prefix_state() {
+    prefix_state_valid_ = false;
+    prefix_pos_ = -1;
+    swap_log_.clear();
+}
+
 bool Model::forward_rows(const int32_t* tokens, int rows, int64_t pos0, bool want_logits, std::string& err) {
     return forward_impl(tokens, rows, pos0, want_logits, false, false, nullptr, err);
 }
@@ -1223,6 +1314,7 @@ bool Model::forward_impl(const int32_t* tokens, int rows, int64_t pos0, bool wan
                         L.blob_table_host[(size_t) e] = (uint64_t) (uintptr_t) svp;
                         L.blob_table_host[(size_t) victim] = 0;
                         L.spare_vram_slot = vslot;
+                        swap_log_.push_back({L.index, e, victim, hslot, vslot, sv});
                         ++n_swaps;
                     }
                     if (n_swaps > 0) {

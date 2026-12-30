@@ -163,6 +163,8 @@ void DraftModel::destroy() {
     active = false;
     weight_bytes = 0;
     scratch_bytes = 0;
+    max_rows_ = 0;
+    ring_valid_from_ = 0;
 }
 
 void* DraftModel::alloc_dev(size_t bytes) {
@@ -443,7 +445,7 @@ bool DraftModel::draft_block(int32_t anchor, int64_t pos0, int n_draft, int32_t*
             seg.hi = pos0 + kBlock;
             seg.window = span;
             seg.cap = L.ring_cap;
-            seg.min_pos = 0;
+            seg.min_pos = ring_valid_from_;
             bk::gqa_window_attn_segs(qo, kHeads, kKvHeads, kHeadDim, &seg, 1, dattn_scratch,
                                      (int64_t) std::max(L.ring_cap, 1), attn, stream, true);
 

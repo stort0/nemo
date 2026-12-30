@@ -117,6 +117,9 @@ public:
     bool load(const std::string& dir, const uint16_t* target_embed, const void* target_head, int target_head_type,
               int context, int max_rows, cudaStream_t stream, std::string& err);
 
+    // Drops draft-ring context before `pos` (used after restoring a prompt prefix).
+    void reset_ring_state(int64_t pos) { ring_valid_from_ = pos; }
+
     // Projects target tap rows ([rows][kTaps*H] fp32 at positions pos0 ..) into
     // every draft layer's K/V ring.
     bool commit_taps(const float* taps_dev, int rows, int64_t pos0, cudaStream_t stream, std::string& err);
@@ -130,6 +133,7 @@ public:
 private:
     void* alloc_dev(size_t bytes);
     int max_rows_ = 0;
+    int64_t ring_valid_from_ = 0;
 };
 
 }  // namespace nemo

@@ -69,6 +69,13 @@ bool Engine::init(const std::string& model_path, const Config& cfg, std::string&
     return true;
 }
 
+void Engine::clear_prompt_cache() {
+    prompt_cache_valid_ = false;
+    prompt_cache_tokens_.clear();
+    prompt_cache_prefix_ = 0;
+    model.clear_prefix_state();
+}
+
 bool Engine::generate(const std::vector<int32_t>& prompt, int max_new, int spec_drafts,
                       const SampleOptions& opt, const std::vector<int32_t>* stop_tokens,
                       std::vector<int32_t>& out_tokens, GenStats& stats, std::string& err,
@@ -96,10 +103,35 @@ bool Engine::generate(const std::vector<int32_t>& prompt, int max_new, int spec_
         return tok == eos_id;
     };
 
+    int64_t cache_start = 0;
+    if (prompt_cache_valid_ && prompt_cache_prefix_ > 0 &&
+        (int64_t) prompt.size() > prompt_cache_prefix_ &&
+        prompt_cache_tokens_.size() >= (size_t) prompt_cache_prefix_) {
+        bool match = true;
+        for (int64_t i = 0; i < prompt_cache_prefix_; ++i) {
+            if (prompt_cache_tokens_[(size_t) i] != prompt[(size_t) i]) { match = false; break; }
+        }
+        if (match) cache_start = prompt_cache_prefix_;
+    }
+    prompt_cache_valid_ = false;
+    prompt_cache_tokens_.clear();
+    prompt_cache_prefix_ = 0;
+
     auto t0 = std::chrono::steady_clock::now();
-    if (!model.reset_state(err)) return false;
+    if (cache_start > 0) {
+        if (!model.restore_prefix_state(cache_start, err)) return false;
+        if (model.has_draft()) model.drafter.reset_ring_state(cache_start);
+    } else {
+        model.clear_prefix_state();
+        if (!model.reset_state(err)) return false;
+        if (model.has_draft()) model.drafter.reset_ring_state(0);
+    }
+
+    const int64_t chunk = (int64_t) model.max_rows;
+    const int64_t full_boundary = ((int64_t) prompt.size() / chunk) * chunk;
+    bool prefix_captured = cache_start > 0 && cache_start == full_boundary;
     int32_t first = 0;
-    for (size_t off = 0; off < prompt.size(); off += (size_t) model.max_rows) {
+    for (size_t off = (size_t) cache_start; off < prompt.size(); off += (size_t) model.max_rows) {
         const int rows = (int) std::min<size_t>((size_t) model.max_rows, prompt.size() - off);
         const bool last = (off + (size_t) rows == prompt.size());
         if (last) {
@@ -115,7 +147,12 @@ bool Engine::generate(const std::vector<int32_t>& prompt, int max_new, int spec_
         } else if (!model.forward_rows(prompt.data() + off, rows, (int64_t) off, false, err)) {
             return false;
         }
+        if (!prefix_captured && full_boundary > 0 && (int64_t) (off + (size_t) rows) == full_boundary) {
+            if (!model.save_prefix_state(full_boundary, err)) return false;
+            prefix_captured = true;
+        }
     }
+    stats.cached_tokens = cache_start;
 
     auto emit = [&](int32_t tok) -> bool {
         out_tokens.push_back(tok);
@@ -191,7 +228,21 @@ bool Engine::generate(const std::vector<int32_t>& prompt, int max_new, int spec_
     }
     auto t3 = std::chrono::steady_clock::now();
     stats.decode_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
-    (void) cudaStreamSynchronize(model.stream);
+    cudaError_t ce = cudaStreamSynchronize(model.stream);
+    if (ce != cudaSuccess) {
+        err = std::string("CUDA sync: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    ce = cudaStreamSynchronize(model.copy_stream);
+    if (ce != cudaSuccess) {
+        err = std::string("CUDA copy sync: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    if (prefix_captured && full_boundary > 0) {
+        prompt_cache_tokens_ = prompt;
+        prompt_cache_prefix_ = full_boundary;
+        prompt_cache_valid_ = true;
+    }
     return true;
 }
 

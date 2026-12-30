@@ -215,6 +215,11 @@ public:
     bool load(const std::string& path, const Config& cfg, std::string& err);
     void destroy();
     bool reset_state(std::string& err);
+    // Prompt-prefix state cache: GDP recurrent/convolution state plus the expert-cache placement it was
+    // computed under. KV/index caches are position-addressed and reused in place.
+    bool save_prefix_state(int64_t pos, std::string& err);
+    bool restore_prefix_state(int64_t pos, std::string& err);
+    void clear_prefix_state();
     bool forward_rows(const int32_t* tokens, int rows, int64_t pos0, bool want_logits, std::string& err);
     bool forward_token(int32_t token, int64_t position, std::string& err) {
         return forward_rows(&token, 1, position, true, err);
@@ -234,6 +239,27 @@ public:
     void print_plan() const;
 
 private:
+    struct SwapEvent {
+        int layer = 0;
+        int expert = 0;
+        int victim = 0;
+        int hslot = 0;
+        int vslot = 0;
+        int spare = 0;
+    };
+    struct SavedLayerCache {
+        int spare_vram_slot = -1;
+        std::vector<int32_t> host_slot;
+        std::vector<int32_t> vram_slot;
+        std::vector<uint64_t> blob_table_host;
+        std::vector<uint32_t> use_count;
+        std::vector<uint32_t> last_use;
+    };
+    std::vector<SwapEvent> swap_log_;
+    std::vector<uint8_t> prefix_gdp_state_, prefix_gdp_conv_;
+    std::vector<SavedLayerCache> prefix_layers_;
+    int64_t prefix_pos_ = -1;
+    bool prefix_state_valid_ = false;
     bool load_dense();
     bool setup_experts(const std::string& path, std::string& err);
     bool setup_scratch(std::string& err);

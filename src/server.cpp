@@ -118,10 +118,15 @@ struct ApiChatChoice {
     std::string finish_reason;
 };
 
+struct ApiPromptTokensDetails {
+    long long cached_tokens = 0;
+};
+
 struct ApiUsage {
     long long prompt_tokens = 0;
     long long completion_tokens = 0;
     long long total_tokens = 0;
+    ApiPromptTokensDetails prompt_tokens_details;
 };
 
 struct ApiChatResponse {
@@ -673,6 +678,7 @@ struct ChatSetup {
     std::string json_schema;
     bool stream = false;
     bool include_usage = false;
+    bool cache_prompt = true;
     std::vector<int32_t> prompt;
 };
 
@@ -721,6 +727,8 @@ bool prepare_chat(ServerState& st, const glz::request& req, const Json& root, Ch
                         setup.stream, err))
         return false;
     if (!parse_stream_options(root, setup.stream, setup.include_usage, err)) return false;
+    bool cache_prompt = true;
+    if (get_bool(field(root, "cache_prompt"), cache_prompt)) setup.cache_prompt = cache_prompt;
     if (!parse_response_format(root, setup.json_schema, err)) return false;
     if (!build_chat_tokens(st.eng->tokenizer, setup.msgs, setup.effort, st.eng->context(), setup.max_new,
                            setup.prompt, nullptr, err, setup.tools,
@@ -740,6 +748,7 @@ struct ChatResult {
     std::string finish_reason;
     long long prompt_tokens = 0;
     long long completion_tokens = 0;
+    long long cached_tokens = 0;
 };
 
 void handle_chat_completions(ServerState& st, const glz::request& req, glz::streaming_response& res) {
@@ -753,6 +762,7 @@ void handle_chat_completions(ServerState& st, const glz::request& req, glz::stre
         ChatResult out;
         {
             std::lock_guard<std::mutex> lock(st.engine_mu);
+            if (!setup.cache_prompt) st.eng->clear_prompt_cache();
             std::vector<int32_t> tokens;
             GenStats stats;
             if (!st.eng->generate(setup.prompt, setup.max_new, st.opts.spec_drafts, setup.sopt,
@@ -780,6 +790,7 @@ void handle_chat_completions(ServerState& st, const glz::request& req, glz::stre
             if (!out.tool_calls.empty() && out.finish_reason == "stop") out.finish_reason = "tool_calls";
             out.prompt_tokens = (long long) setup.prompt.size();
             out.completion_tokens = (long long) tokens.size();
+            out.cached_tokens = stats.cached_tokens;
         }
         const std::string id = make_id("chatcmpl");
         ApiChatResponse r;
@@ -804,7 +815,11 @@ void handle_chat_completions(ServerState& st, const glz::request& req, glz::stre
         }
         c.finish_reason = out.finish_reason;
         r.choices.push_back(std::move(c));
-        r.usage = {out.prompt_tokens, out.completion_tokens, out.prompt_tokens + out.completion_tokens};
+        r.usage = {};
+        r.usage.prompt_tokens = out.prompt_tokens;
+        r.usage.completion_tokens = out.completion_tokens;
+        r.usage.total_tokens = out.prompt_tokens + out.completion_tokens;
+        r.usage.prompt_tokens_details.cached_tokens = out.cached_tokens;
         send_stream_json(res, 200, write_json(r));
         return;
     }
@@ -848,9 +863,14 @@ void handle_chat_completions(ServerState& st, const glz::request& req, glz::stre
             ch.choices.push_back(std::move(sc));
             stream->send_event("", write_json_omit_null(ch));
         };
-        auto send_final = [&](const std::string& finish, long long prompt_tokens, long long completion_tokens) {
+        auto send_final = [&](const std::string& finish, long long prompt_tokens, long long completion_tokens,
+                              long long cached_tokens) {
             if (!stream) return;
-            ApiUsage usage{prompt_tokens, completion_tokens, prompt_tokens + completion_tokens};
+            ApiUsage usage;
+            usage.prompt_tokens = prompt_tokens;
+            usage.completion_tokens = completion_tokens;
+            usage.total_tokens = prompt_tokens + completion_tokens;
+            usage.prompt_tokens_details.cached_tokens = cached_tokens;
             ApiChatChunk ch;
             ch.id = id;
             ch.created = created;
@@ -925,6 +945,7 @@ void handle_chat_completions(ServerState& st, const glz::request& req, glz::stre
         bool ok = false;
         {
             std::lock_guard<std::mutex> lock(state.engine_mu);
+            if (!setup.cache_prompt) state.eng->clear_prompt_cache();
             auto on_token = [&](int32_t tok) {
                 if (is_stop_id(state.stop_ids, tok)) return;
                 ChatDelta d;
@@ -950,7 +971,7 @@ void handle_chat_completions(ServerState& st, const glz::request& req, glz::stre
         else if ((int64_t) tokens.size() >= setup.max_new) finish = "length";
         else finish = "stop";
         if (!parser.tool_calls().empty() && finish == "stop") finish = "tool_calls";
-        send_final(finish, (long long) setup.prompt.size(), (long long) tokens.size());
+        send_final(finish, (long long) setup.prompt.size(), (long long) tokens.size(), stats.cached_tokens);
     }).detach();
 }
 
@@ -975,6 +996,9 @@ void handle_completions(ServerState& st, const glz::request& req, glz::streaming
         send_stream_error(res, 400, err);
         return;
     }
+    bool cache_prompt = true;
+    bool req_cache_prompt = true;
+    if (get_bool(field(root, "cache_prompt"), req_cache_prompt)) cache_prompt = req_cache_prompt;
 
     std::vector<int32_t> prompt;
     {
@@ -997,8 +1021,10 @@ void handle_completions(ServerState& st, const glz::request& req, glz::streaming
         std::string content;
         std::string finish;
         long long completion_tokens = 0;
+        long long cached_tokens = 0;
         {
             std::lock_guard<std::mutex> lock(st.engine_mu);
+            if (!cache_prompt) st.eng->clear_prompt_cache();
             std::vector<int32_t> tokens;
             GenStats stats;
             if (!st.eng->generate(prompt, max_new, st.opts.spec_drafts, sopt, &st.stop_ids,
@@ -1012,6 +1038,7 @@ void handle_completions(ServerState& st, const glz::request& req, glz::streaming
             finish = (stop_hit || (!tokens.empty() && is_stop_id(st.stop_ids, tokens.back()))) ? "stop"
                    : ((int64_t) tokens.size() >= max_new ? "length" : "stop");
             completion_tokens = (long long) tokens.size();
+            cached_tokens = stats.cached_tokens;
         }
         ApiCompletionResponse r;
         r.id = id;
@@ -1021,7 +1048,11 @@ void handle_completions(ServerState& st, const glz::request& req, glz::streaming
         c.text = content;
         c.finish_reason = finish;
         r.choices.push_back(std::move(c));
-        r.usage = {(long long) prompt.size(), completion_tokens, (long long) prompt.size() + completion_tokens};
+        r.usage = {};
+        r.usage.prompt_tokens = (long long) prompt.size();
+        r.usage.completion_tokens = completion_tokens;
+        r.usage.total_tokens = (long long) prompt.size() + completion_tokens;
+        r.usage.prompt_tokens_details.cached_tokens = cached_tokens;
         send_stream_json(res, 200, write_json(r));
         return;
     }
@@ -1047,7 +1078,7 @@ void handle_completions(ServerState& st, const glz::request& req, glz::streaming
         ++st.active;
     }
     std::thread([st_ptr, stream_ptr, prompt, sopt, max_new, stops, id, created, model,
-                 send_text_chunk]() {
+                 send_text_chunk, cache_prompt]() {
         ServerState& state = *st_ptr;
         ActiveDone active_done{st_ptr};
         const size_t keep_tail = stops.empty() ? 0 : max_stop_len(stops) - 1;
@@ -1081,6 +1112,7 @@ void handle_completions(ServerState& st, const glz::request& req, glz::streaming
         bool ok = false;
         {
             std::lock_guard<std::mutex> lock(state.engine_mu);
+            if (!cache_prompt) state.eng->clear_prompt_cache();
             auto on_token = [&](int32_t tok) {
                 if (state.eng->tokenizer.is_special(tok)) return;
                 feed_bytes(state.eng->tokenizer.token_bytes(tok), false);

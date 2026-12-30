@@ -28,6 +28,7 @@ struct GenStats {
     int64_t drafted = 0;
     int64_t accepted = 0;
     int64_t decoded_rows = 0;
+    int64_t cached_tokens = 0;
     double prompt_ms = 0.0;
     double decode_ms = 0.0;
 };
@@ -42,6 +43,9 @@ public:
 
     bool init(const std::string& model_path, const Config& cfg, std::string& err);
 
+    // Drop the in-memory prompt prefix cache (the next generate fully prefills its prompt).
+    void clear_prompt_cache();
+
     // Generates at most max_new tokens (0 = bounded only by context and stop
     // tokens). Stop-token ids are emitted in out_tokens/on_token and end the
     // request. Greedy requests use DFlash2 speculation when spec_drafts > 0 and
@@ -50,6 +54,13 @@ public:
                   const SampleOptions& opt, const std::vector<int32_t>* stop_tokens,
                   std::vector<int32_t>& out_tokens, GenStats& stats, std::string& err,
                   const std::function<void(int32_t)>& on_token = {});
+
+private:
+    // Prefix cache for the single live state. The token list is the last prompt whose state snapshot was saved;
+    // generated decode tokens are not cached. Only chunk-aligned prompt prefixes are reused.
+    bool prompt_cache_valid_ = false;
+    std::vector<int32_t> prompt_cache_tokens_;
+    int64_t prompt_cache_prefix_ = 0;
 };
 
 }  // namespace nemo
