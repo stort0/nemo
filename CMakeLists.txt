@@ -64,8 +64,25 @@ endif()
 
 add_subdirectory("${BASALT_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/basalt" EXCLUDE_FROM_ALL)
 
+# Glaze (JSON + HTTP server) and standalone Asio are pinned git submodules.
+set(GLAZE_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/glaze"
+    CACHE PATH "Glaze source dir (pinned submodule)")
+set(ASIO_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/asio"
+    CACHE PATH "Asio source dir (pinned submodule)")
+if(NOT EXISTS "${GLAZE_SOURCE_DIR}/include/glaze/glaze.hpp")
+  message(FATAL_ERROR "glaze submodule missing at ${GLAZE_SOURCE_DIR}: run `git submodule update --init --recursive`")
+endif()
+if(NOT EXISTS "${ASIO_SOURCE_DIR}/asio/include/asio.hpp")
+  message(FATAL_ERROR "asio submodule missing at ${ASIO_SOURCE_DIR}: run `git submodule update --init --recursive`")
+endif()
+set(glaze_INSTALL OFF CACHE BOOL "Do not install bundled Glaze" FORCE)
+add_subdirectory("${GLAZE_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/glaze" EXCLUDE_FROM_ALL)
+add_library(nemo_asio INTERFACE)
+target_include_directories(nemo_asio INTERFACE "${ASIO_SOURCE_DIR}/asio/include")
+target_compile_definitions(nemo_asio INTERFACE ASIO_STANDALONE)
+
 find_package(Threads REQUIRED)
-add_library(nemo_core STATIC src/gguf.cpp src/draft.cpp src/model.cpp src/nemo_ops.cu)
+add_library(nemo_core STATIC src/gguf.cpp src/draft.cpp src/model.cpp src/engine.cpp src/nemo_ops.cu)
 target_include_directories(nemo_core PUBLIC
   ${BASALT_SOURCE_DIR}/include
   ${BASALT_SOURCE_DIR}/src
@@ -85,9 +102,9 @@ target_link_libraries(nemo_core PUBLIC
   Threads::Threads
 )
 
-add_executable(nemo src/main.cpp)
+add_executable(nemo src/main.cpp src/chat.cpp src/server.cpp)
 target_compile_features(nemo PRIVATE cxx_std_23)
-target_link_libraries(nemo PRIVATE nemo_core)
+target_link_libraries(nemo PRIVATE nemo_core glaze::glaze nemo_asio)
 set_property(TARGET nemo PROPERTY BUILD_RPATH /opt/cuda/lib64)
 
 add_executable(nemo-bench src/bench.cpp)

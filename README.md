@@ -1,9 +1,11 @@
 # nemo — NemoChonk-Nano-95B-A7B inference engine
 
 Lean inference engine for `NemoChonk-Nano-95B-A7B` (Mistral 5 Nano, `nemochonk` GGUF
-architecture), targeting a 16 GB CUDA GPU plus ~16 GB host RAM. Routed experts that do
-not fit in VRAM stay resident in locked host RAM (never streamed from disk during
+architecture), targeting a 16 GB CUDA GPU plus available host RAM. Routed experts that
+do not fit in VRAM stay resident in locked host RAM (never streamed from disk during
 inference); a small adaptive cache exchanges hot experts between host RAM and VRAM.
+There is no fixed 16 GiB host-RAM cap: by default the loader budgets all available RAM
+minus a 1 GiB margin (override with `--ram-gb N`).
 
 An optional DFlash2 speculative drafter (`--draft DIR`) is supported for greedy decoding.
 
@@ -46,17 +48,38 @@ Token IDs and sampling controls:
 ./build/nemo -m model.gguf -p "Once upon a time" -n 128 --temp 0.7 --top-p 0.95 --top-k 40 --seed 1
 ```
 
-Interactive chat using the model's `tokenizer.chat_template` (multi-turn KV/state reuse;
-`/clear`, `/system TEXT`, `/exit` are supported):
+Chat using the model's `tokenizer.chat_template` (Mistral 5 format: `[THINK]`,
+`[TOOL_CALLS]NAME[ARGS]{json}`, `[TOOL_RESULTS]`):
 
 ```bash
-./build/nemo -m model.gguf --chat --ctx 8192
+# interactive chat is the default when no prompt/tokens/server flag is given
+./build/nemo -m model.gguf --ctx 8192
 ./build/nemo -m model.gguf --chat -p "Explain CPU caches in two sentences." -n 128
 ./build/nemo -m model.gguf --chat --system "You are concise." --reasoning-effort high
 ```
 
+Interactive commands: `/exit`/`/quit`, `/reset`/`/clear`, `/system TEXT`, `/help`.
 Chat hides `[THINK]...[/THINK]` reasoning by default; pass `--show-thinking` to print it.
-`--reasoning-effort` accepts `low`, `high` (default) or `max`.
+`--reasoning-effort` accepts `low`, `high` (default) or `max` (client spellings
+`none`/`minimal`/`medium`/`xhigh` are mapped accordingly).
+
+### OpenAI-compatible server and tools
+
+```bash
+./build/nemo -m model.gguf --serve --host 127.0.0.1 --port 8080 --ctx 8192 \
+  --draft "/path/to/NemoChonk-Nano-95B-A7B-DFlash2" --served-model-name nemochonk
+```
+
+Endpoints: `GET /health`, `GET /v1/models`, `GET /v1/models/:id`,
+`POST /v1/chat/completions` (non-streaming and SSE streaming) and
+`POST /v1/completions`. Chat requests accept `messages`, OpenAI-style
+`tools=[{"type":"function","function":{...}}]`, `tool_choice`
+(`auto`/`none`/`required`/named function), `reasoning_effort`, `response_format`
+(`text`/`json_object`/`json_schema`), `stop`, sampling controls, `max_tokens` and
+`stream_options.include_usage`. Tool calls are emitted in OpenAI `tool_calls` deltas
+(streaming) or in the assistant message (non-streaming), and `role: "tool"` results are
+matched back to their call ids when rebuilding the prompt. Requests are serialized on
+the single model instance.
 
 ### DFlash2 speculative decoding (greedy)
 
@@ -95,8 +118,8 @@ Measured with `--ctx 2048` on an RTX 5080 16 GB + Ryzen 7 7800X3D + 30 GB RAM:
   VRAM (229–231 of 512 experts per layer) and ~15.7 GiB locked host RAM.
 - With `--draft`: DFlash2 weights + codebooks + KV rings ~1.1 GiB VRAM and ~12 MiB
   scratch; routed experts then use ~11.2 GiB VRAM (206–207 per MoE layer plus one
-  spare swap slot per layer) and ~16.6 GiB locked host RAM. With `--draft` and no explicit `--ram-gb`, the loader allows up to
-  available RAM minus a 1 GiB margin (cap 20 GiB) so the extra host experts fit.
+  spare swap slot per layer) and ~16.6 GiB locked host RAM. Without an explicit
+  `--ram-gb`, the loader budgets all available host RAM minus a 1 GiB margin.
 - KV/index caches and scratch fit in the remaining VRAM (~256 MiB reserve).
 - Larger `--ctx` reduces the number of VRAM experts slightly and increases host expert
   storage correspondingly; the loader picks the split automatically within the VRAM/RAM

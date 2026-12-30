@@ -188,10 +188,9 @@ bool Model::load(const std::string& path, const Config& c, std::string& err) {
         if (cfg.ram_budget == 0) {
             size_t avail = available_host_bytes();
             size_t margin = 1024ull << 20;
-            // The short drafter weights take ~1.1 GiB of VRAM, so ~0.6 GiB more
-            // of routed experts live in host RAM while drafting.
-            size_t cap = (cfg.draft_dir.empty() ? 16ull : 20ull) << 30;
-            cfg.ram_budget = avail > margin ? std::min(cap, avail - margin) : avail * 8 / 10;
+            // No fixed cap: use all available host RAM minus a 1 GiB margin so the
+            // routed-expert host pool fits even with larger contexts and the drafter.
+            cfg.ram_budget = avail > margin ? avail - margin : avail * 8 / 10;
         }
 
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));

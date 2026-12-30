@@ -1,7 +1,8 @@
-#include "model.hpp"
+#include "engine.hpp"
+#include "chat.hpp"
+#include "server.hpp"
 
 #include "basalt/program/tokenizer.hpp"
-#include "program/tokenizer/pretok_cased.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -12,13 +13,10 @@
 #include <iostream>
 #include <random>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace {
-
-void pretok_mistral5(const char* text, size_t size, std::vector<size_t>& ends) {
-    basalt::program::tokenizer::pretok_cased(text, size, ends, {false, true});
-}
 
 uint32_t sample_token(const float* logits, int n_vocab, float temp, int top_k, float top_p, std::mt19937& rng) {
     if (temp <= 0.f) {
@@ -58,47 +56,160 @@ uint32_t sample_token(const float* logits, int n_vocab, float temp, int top_k, f
     return (uint32_t) idx[dist(rng)];
 }
 
-struct ChatMessage {
-    std::string role;
-    std::string content;
-};
-
-// Text-only rendering of the model's chat template (tokenizer.chat_template).
-std::string render_chat_text(const std::vector<ChatMessage>& messages, const std::string& effort) {
-    std::string out = "<s>";
-    bool first_user = true;
-    bool has_text = false;
-    auto append_content = [&](const std::string& content) {
-        if (content.empty()) return;
-        if (has_text) out += "\n\n";
-        out += content;
-        has_text = true;
+int run_chat_mode(nemo::Engine& eng, int max_new, int spec_drafts, const nemo::SampleOptions& opt,
+                  const std::string& reasoning_effort, const std::string& initial_system,
+                  bool show_reasoning, bool show_tokens, const std::string& one_shot,
+                  std::string& err) {
+    const int32_t eos_id = eng.model.meta().eos_id;
+    const std::vector<int32_t> stop_ids = {eos_id};
+    std::vector<nemo::ChatMessage> history;
+    auto make_msg = [](const char* role, const std::string& content) {
+        nemo::ChatMessage m;
+        m.role = role;
+        m.content = content;
+        return m;
     };
-    for (size_t i = 0; i < messages.size(); ++i) {
-        const ChatMessage& m = messages[i];
-        const bool first = (i == 0 || messages[i - 1].role != m.role);
-        const bool last = (i + 1 == messages.size() || messages[i + 1].role != m.role);
-        if (first || m.role == "system") has_text = false;
-        if (m.role == "system") {
-            out += "[SYSTEM_PROMPT]";
-            append_content(m.content);
-            out += "[/SYSTEM_PROMPT]";
-        } else if (m.role == "user") {
-            if (first_user) {
-                first_user = false;
-                out += "[MODEL_SETTINGS]{\"reasoning_effort\": \"";
-                out += effort;
-                out += "\"}[/MODEL_SETTINGS]";
-            }
-            if (first) out += "[INST]";
-            append_content(m.content);
-            if (last) out += "[/INST]";
-        } else if (m.role == "assistant") {
-            append_content(m.content);
-            if (last) out += "</s>";
+    std::string system_text = initial_system;
+    if (!system_text.empty()) history.push_back(make_msg("system", system_text));
+    std::vector<nemo::ChatToolDef> tools;
+
+    auto print_stats = [](const nemo::GenStats& st) {
+        const double dec_tok = (double) std::max<int64_t>(0, st.generated - 1);
+        const double tps = st.decode_ms > 0 ? dec_tok / (st.decode_ms / 1000.0) : 0.0;
+        std::fprintf(stderr,
+                     "[nemo] prompt=%lld tok in %.1f ms (%.1f t/s) | gen=%lld tok in %.1f ms (%.1f t/s) | "
+                     "rounds=%lld drafted=%lld accepted=%lld (%.1f%%)\n",
+                     (long long) st.prompt_tokens, st.prompt_ms,
+                     st.prompt_ms > 0 ? st.prompt_tokens / (st.prompt_ms / 1000.0) : 0.0,
+                     (long long) st.generated, st.decode_ms, tps,
+                     (long long) st.rounds, (long long) st.drafted, (long long) st.accepted,
+                     st.drafted ? 100.0 * (double) st.accepted / (double) st.drafted : 0.0);
+    };
+
+    auto run_turn = [&](const std::string& user_text, bool print_newline) -> bool {
+        history.push_back(make_msg("user", user_text));
+        std::vector<int32_t> prompt_tokens;
+        std::vector<nemo::ChatMessage> used;
+        if (!nemo::build_chat_tokens(eng.tokenizer, history, reasoning_effort, eng.context(), max_new,
+                                     prompt_tokens, &used, err, tools)) {
+            std::fprintf(stderr, "[nemo] %s\n", err.c_str());
+            history.pop_back();
+            return false;
         }
+        if (show_tokens) {
+            std::fprintf(stderr, "prompt tokens:");
+            for (int32_t id : prompt_tokens) std::fprintf(stderr, " %d", id);
+            std::fprintf(stderr, "\n");
+        }
+        std::vector<int32_t> out;
+        nemo::GenStats st;
+        nemo::ChatStreamParser parser(tools, true);
+        const bool ansi = isatty(fileno(stdout)) != 0;
+        bool reasoning_open = false;
+        bool reasoning_printed = false;
+        auto begin_reasoning = [&] {
+            if (reasoning_open) return;
+            if (ansi) std::fputs("\x1b[2m", stdout);
+            std::fputs("[thinking]\n", stdout);
+            reasoning_open = true;
+            reasoning_printed = true;
+        };
+        auto end_reasoning = [&] {
+            if (!reasoning_open) return;
+            if (ansi) std::fputs("\x1b[0m", stdout);
+            std::fputs("\n[/thinking]\n\n", stdout);
+            reasoning_open = false;
+            std::fflush(stdout);
+        };
+        auto emit_reasoning = [&](const std::string& r) {
+            if (!show_reasoning || r.empty()) return;
+            begin_reasoning();
+            std::fwrite(r.data(), 1, r.size(), stdout);
+            std::fflush(stdout);
+        };
+        auto emit_content = [&](const std::string& c) {
+            if (c.empty()) return;
+            end_reasoning();
+            std::fwrite(c.data(), 1, c.size(), stdout);
+            std::fflush(stdout);
+        };
+        auto on_token = [&](int32_t id) {
+            if (id == eos_id) return;
+            nemo::ChatDelta d;
+            parser.feed(eng.tokenizer, id, d);
+            if (!d.reasoning.empty()) emit_reasoning(d.reasoning);
+            if (!d.content.empty()) emit_content(d.content);
+        };
+        if (!eng.generate(prompt_tokens, max_new, spec_drafts, opt, &stop_ids, out, st, err, on_token)) {
+            end_reasoning();
+            std::fprintf(stderr, "[nemo] generate failed: %s\n", err.c_str());
+            history.pop_back();
+            return false;
+        }
+        nemo::ChatDelta tail;
+        parser.finish(tail);
+        if (!tail.reasoning.empty()) emit_reasoning(tail.reasoning);
+        if (!tail.content.empty()) emit_content(tail.content);
+        std::string content = parser.content();
+        std::string reasoning = parser.reasoning();
+        std::vector<nemo::ChatToolCall> calls = parser.tool_calls();
+        if (content.empty() && !reasoning.empty()) {
+            content = reasoning;
+            reasoning.clear();
+            if (!show_reasoning || !reasoning_printed) emit_content(content);
+        }
+        end_reasoning();
+        for (const auto& c : calls) {
+            std::printf("[tool_call] %s %s\n", c.name.c_str(), c.arguments.c_str());
+        }
+        if (print_newline) {
+            std::fputc('\n', stdout);
+            std::fflush(stdout);
+        }
+        print_stats(st);
+        history = std::move(used);
+        nemo::ChatMessage am;
+        am.role = "assistant";
+        am.content = content;
+        am.reasoning = reasoning;
+        am.tool_calls = std::move(calls);
+        history.push_back(std::move(am));
+        return true;
+    };
+
+    if (!one_shot.empty()) return run_turn(one_shot, true) ? 0 : 1;
+
+    const std::string max_desc = max_new > 0 ? std::to_string(max_new) : std::string("uncapped");
+    std::fprintf(stderr,
+                 "[nemo] chat mode (ctx=%lld, spec=%d, max-tokens=%s) — /exit to quit, /reset to clear history\n",
+                 (long long) eng.context(), spec_drafts, max_desc.c_str());
+    std::string line;
+    for (;;) {
+        std::fputs("> ", stdout);
+        std::fflush(stdout);
+        if (!std::getline(std::cin, line)) break;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        if (line == "/exit" || line == "/quit") break;
+        if (line == "/help") {
+            std::fprintf(stderr, "chat commands: /exit, /quit, /reset, /clear, /system TEXT, /help\n");
+            continue;
+        }
+        if (line == "/reset" || line == "/clear") {
+            history.clear();
+            if (!system_text.empty()) history.push_back(make_msg("system", system_text));
+            std::fprintf(stderr, "[nemo] history cleared\n");
+            continue;
+        }
+        if (line.rfind("/system", 0) == 0) {
+            system_text = line.size() > 7 ? line.substr(8) : std::string();
+            history.clear();
+            if (!system_text.empty()) history.push_back(make_msg("system", system_text));
+            continue;
+        }
+        if (!run_turn(line, true)) continue;
     }
-    return out;
+    return 0;
 }
 
 }  // namespace
@@ -116,12 +227,17 @@ int main(int argc, char** argv) {
     bool debug = false;
     bool show_tokens = false;
     bool chat_mode = false;
+    bool chat_flag = false;
+    bool serve = false;
     bool max_new_set = false;
     bool show_thinking = false;
     std::string system_prompt;
     std::string reasoning_effort = "high";
     std::string draft_dir;
     int draft_k = 3;
+    std::string host = "127.0.0.1";
+    int port = 8080;
+    std::string model_id = "nemochonk-nano-95b-a7b";
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -142,29 +258,77 @@ int main(int argc, char** argv) {
         else if (a == "--no-bos") no_bos = true;
         else if (a == "--debug") debug = true;
         else if (a == "--show-tokens") show_tokens = true;
-        else if (a == "--chat") chat_mode = true;
+        else if (a == "--chat") { chat_mode = true; chat_flag = true; }
         else if (a == "--system") { system_prompt = next(); chat_mode = true; }
         else if (a == "--reasoning-effort") reasoning_effort = next();
         else if (a == "--show-thinking") show_thinking = true;
+        else if (a == "--hide-reasoning") show_thinking = false;
         else if (a == "--draft") draft_dir = next();
         else if (a == "--draft-k") draft_k = std::stoi(next());
+        else if (a == "--serve") serve = true;
+        else if (a == "--host") host = next();
+        else if (a == "--port") port = std::stoi(next());
+        else if (a == "--served-model-name" || a == "--model-name") model_id = next();
+        else if (a == "--help" || a == "-h") {
+            std::fprintf(stderr,
+                "usage: nemo -m model.gguf [options]\n"
+                "  (default)              interactive chat (or raw completion with -p/--tokens)\n"
+                "  --serve                OpenAI-compatible HTTP server (/v1/models, /v1/chat/completions, /v1/completions)\n"
+                "  -p, --prompt TEXT      raw completion unless --chat is given\n"
+                "  --tokens A,B,C         raw completion from token ids\n"
+                "  -n, --max-tokens N     max generated tokens (raw default 16, chat 512, server uncapped)\n"
+                "  --ctx N                context length (default 8192)\n"
+                "  --chat                 chat mode (interactive, or one-shot with -p)\n"
+                "  --system TEXT          default system prompt for chat\n"
+                "  --reasoning-effort E   low | high (default) | max (also accepts medium/xhigh)\n"
+                "  --show-thinking        print [THINK] reasoning in chat\n"
+                "  --draft DIR --draft-k K   DFlash2 speculative decoding (greedy only)\n"
+                "  --host ADDR --port N --served-model-name ID   server options\n"
+                "  --ram-gb N --vram-gb N --temp T --top-p P --top-k K --seed S\n"
+                "  --no-bos --debug --show-tokens\n");
+            return 0;
+        }
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
     if (model_path.empty()) {
         std::fprintf(stderr,
-                     "usage: nemo -m model.gguf [-p text | --tokens a,b,c] [-n N] [--chat [--system TEXT]]\n");
+                     "usage: nemo -m model.gguf [--chat | -p TEXT | --tokens A,B,C | --serve] [options]\n");
         return 2;
     }
-    if (reasoning_effort != "low" && reasoning_effort != "high" && reasoning_effort != "max") {
-        std::fprintf(stderr, "reasoning-effort must be low, high or max\n");
-        return 2;
+    {
+        const std::string norm = nemo::normalize_reasoning_effort(reasoning_effort);
+        if (norm.empty()) {
+            std::fprintf(stderr, "reasoning-effort must be low, high or max\n");
+            return 2;
+        }
+        reasoning_effort = norm;
     }
     if (draft_k < 1 || draft_k > nemo::DraftModel::kMaxDrafts) {
         std::fprintf(stderr, "--draft-k must be 1..%d\n", nemo::DraftModel::kMaxDrafts);
         return 2;
     }
+    if (port <= 0 || port > 65535) { std::fprintf(stderr, "invalid --port %d\n", port); return 2; }
     if (cfg.context <= 0) cfg.context = 8192;
-    if (!max_new_set && chat_mode) max_new = 512;
+    const bool have_prompt = !prompt_text.empty() || !tokens_arg.empty();
+    if (serve && have_prompt) {
+        std::fprintf(stderr, "error: --serve cannot be combined with -p/--prompt or --tokens\n");
+        return 2;
+    }
+    if (serve && chat_mode) {
+        std::fprintf(stderr, "error: --serve cannot be combined with --chat/--system\n");
+        return 2;
+    }
+    if (chat_mode && !tokens_arg.empty()) {
+        std::fprintf(stderr, "error: --tokens cannot be combined with --chat\n");
+        return 2;
+    }
+    (void) chat_flag;
+    // Default with no one-shot prompt is interactive chat, matching the Muse CLI.
+    if (!serve && !chat_mode && !have_prompt) chat_mode = true;
+    if (!max_new_set) {
+        if (serve) max_new = 0;
+        else if (chat_mode) max_new = 512;
+    }
     if (max_new < 0) max_new = 0;
     if (!draft_dir.empty()) {
         if (temp > 0.f) {
@@ -174,21 +338,29 @@ int main(int argc, char** argv) {
         }
     }
 
-    nemo::Model model;
+    nemo::Engine engine;
     std::string err;
     auto t_load0 = std::chrono::steady_clock::now();
-    if (!model.load(model_path, cfg, err)) {
+    if (!engine.init(model_path, cfg, err)) {
         std::fprintf(stderr, "load failed: %s\n", err.c_str());
         return 1;
     }
     auto t_load1 = std::chrono::steady_clock::now();
+    nemo::Model& model = engine.model;
+    basalt::program::Tokenizer& tok = engine.tokenizer;
 
-    basalt::program::Tokenizer tok;
-    tok.set_pretokenize(pretok_mistral5);
-    tok.set_ignore_merges(true);
-    if (!tok.load(model.gg.meta.vocab_json, model.gg.meta.merges_txt, model.gg.meta.types_json, err)) {
-        std::fprintf(stderr, "tokenizer load failed: %s\n", err.c_str());
-        return 1;
+    if (serve) {
+        nemo::ServerOptions so;
+        so.host = host;
+        so.port = port;
+        so.model_id = model_id;
+        so.spec_drafts = draft_k;
+        so.max_new_default = max_new;
+        if (!nemo::run_server(engine, so, err)) {
+            std::fprintf(stderr, "server failed: %s\n", err.c_str());
+            return 1;
+        }
+        return 0;
     }
 
     std::mt19937 rng(seed);
@@ -406,232 +578,12 @@ int main(int argc, char** argv) {
     }
 
     // ---- Chat mode (one-shot with -p, or interactive on stdin) ----
-    std::vector<ChatMessage> history;
-    if (!system_prompt.empty()) history.push_back({"system", system_prompt});
-    std::vector<int32_t> consumed;
-    bool state_valid = false;
-
-    auto reset_chat_state = [&]() -> bool {
-        if (!model.reset_state(err)) {
-            std::fprintf(stderr, "reset failed: %s\n", err.c_str());
-            return false;
-        }
-        consumed.clear();
-        state_valid = false;
-        return true;
-    };
-
-    auto run_chat_turn = [&](const std::string& user_text, bool print_newline) -> bool {
-        history.push_back({"user", user_text});
-        std::vector<int32_t> full;
-        std::string rendered;
-        for (;;) {
-            rendered = render_chat_text(history, reasoning_effort);
-            full.clear();
-            if (!tok.encode(rendered, true, {}, {}, full, err)) {
-                std::fprintf(stderr, "tokenize failed: %s\n", err.c_str());
-                return false;
-            }
-            if ((int64_t) full.size() + max_new + 2 <= model.context) break;
-            size_t drop = 0;
-            while (drop < history.size() && history[drop].role == "system") ++drop;
-            if (drop >= history.size()) {
-                std::fprintf(stderr, "system prompt + generation exceeds context\n");
-                return false;
-            }
-            history.erase(history.begin() + (ptrdiff_t) drop);
-        }
-        if (show_tokens) {
-            std::fprintf(stderr, "prompt tokens:");
-            for (int32_t id : full) std::fprintf(stderr, " %d", id);
-            std::fprintf(stderr, "\n");
-        }
-
-        const bool fast_greedy = temp <= 0.f && !debug;
-        int32_t first_token = 0;
-        bool prefix = state_valid && full.size() >= consumed.size() &&
-                      std::equal(consumed.begin(), consumed.end(), full.begin());
-        if (prefix && full.size() == consumed.size()) prefix = false;  // need fresh logits
-        if (!prefix) {
-            if (!reset_chat_state()) return false;
-            state_valid = true;
-            if (fast_greedy) {
-                if (!forward_prompt_chunks_argmax(full.data(), full.size(), 0, first_token)) return false;
-            } else if (!forward_prompt_chunks(full.data(), full.size(), 0, true)) return false;
-            consumed = full;
-        } else {
-            const size_t base = consumed.size();
-            if (fast_greedy) {
-                if (!forward_prompt_chunks_argmax(full.data() + base, full.size() - base, (int64_t) base, first_token))
-                    return false;
-            } else if (!forward_prompt_chunks(full.data() + base, full.size() - base, (int64_t) base, true)) return false;
-            consumed.insert(consumed.end(), full.begin() + (ptrdiff_t) base, full.end());
-        }
-
-        int32_t think_start = -1, think_end = -1;
-        {
-            std::vector<int32_t> t;
-            if (tok.encode("[THINK]", true, {}, {}, t, err) && t.size() == 1) think_start = t[0];
-            t.clear();
-            if (tok.encode("[/THINK]", true, {}, {}, t, err) && t.size() == 1) think_end = t[0];
-        }
-        std::vector<int32_t> generated;
-        std::string reply;
-        bool in_think = false;
-        auto emit_chat = [&](int32_t token) -> bool {
-            if (token == eos_id) return true;
-            generated.push_back(token);
-            const std::string& bytes = tok.token_bytes(token);
-            reply += bytes;
-            if (token == think_start) {
-                in_think = true;
-                if (show_thinking) { std::fwrite(bytes.data(), 1, bytes.size(), stdout); std::fflush(stdout); }
-            } else if (token == think_end) {
-                in_think = false;
-                if (show_thinking) { std::fwrite(bytes.data(), 1, bytes.size(), stdout); std::fflush(stdout); }
-            } else if (!in_think || show_thinking) {
-                std::fwrite(bytes.data(), 1, bytes.size(), stdout);
-                std::fflush(stdout);
-            }
-            return false;
-        };
-        bool stopped = false;
-        int64_t spec_rounds = 0, spec_req = 0, spec_acc = 0;
-        if (!model.has_draft()) {
-            int32_t cur = fast_greedy ? first_token : 0;
-            for (int step = 0; step < max_new; ++step) {
-                uint32_t picked;
-                if (fast_greedy) {
-                    picked = (uint32_t) cur;
-                } else {
-                    print_debug_top(step);
-                    picked = sample_token(model.logits_ptr(), n_vocab, temp, top_k, top_p, rng);
-                }
-                if (emit_chat((int32_t) picked)) { stopped = true; break; }
-                if (step + 1 >= max_new) break;
-                if (fast_greedy) {
-                    int32_t next = 0;
-                    if (!model.forward_token_argmax((int32_t) picked, model.pos, next, err)) {
-                        std::fprintf(stderr, "forward failed at step %d: %s\n", step, err.c_str());
-                        return false;
-                    }
-                    cur = next;
-                } else if (!model.forward_token((int32_t) picked, model.pos, err)) {
-                    std::fprintf(stderr, "forward failed at step %d: %s\n", step, err.c_str());
-                    return false;
-                }
-            }
-            (void) stopped;
-        } else if (max_new > 0) {
-            if (!fast_greedy) print_debug_top(0);
-            int32_t anchor = fast_greedy ? first_token
-                                         : (int32_t) sample_token(model.logits_ptr(), n_vocab, 0.f, 0, 1.f, rng);
-            stopped = emit_chat(anchor);
-            while (!stopped && (int) generated.size() < max_new) {
-                const int64_t P = model.pos;
-                const int rem = max_new - (int) generated.size();
-                const int k = std::min(draft_k, std::max(0, rem - 1));
-                int32_t drafts[8] = {};
-                float conf[8] = {};
-                if (k > 0) {
-                    if (!model.drafter.draft_block(anchor, P, k, drafts, conf, model.stream, err)) {
-                        std::fprintf(stderr, "draft failed at pos %lld: %s\n", (long long) P, err.c_str());
-                        return false;
-                    }
-                }
-                int32_t batch[8] = {};
-                batch[0] = anchor;
-                for (int i = 0; i < k; ++i) batch[i + 1] = drafts[i];
-                if (!model.forward_verify(batch, 1 + k, P, err)) {
-                    std::fprintf(stderr, "verify forward failed at pos %lld: %s\n", (long long) P, err.c_str());
-                    return false;
-                }
-                int A = 0;
-                while (A < k && model.verify_argmax(A) == drafts[A]) ++A;
-                ++spec_rounds;
-                spec_req += k;
-                spec_acc += A;
-                int emitted = 0;
-                for (int i = 0; i < A; ++i) {
-                    if (emit_chat(drafts[i])) { stopped = true; break; }
-                    ++emitted;
-                }
-                int32_t next_anchor = -1;
-                if (!stopped) {
-                    next_anchor = model.verify_argmax(A < k ? A : k);
-                    if (emit_chat(next_anchor)) stopped = true;
-                }
-                int kept = 1 + emitted;
-                if (kept > 1 + k) kept = 1 + k;
-                if (!model.settle_verify(kept, P, err)) {
-                    std::fprintf(stderr, "settle failed at pos %lld: %s\n", (long long) P, err.c_str());
-                    return false;
-                }
-                if (stopped) break;
-                anchor = next_anchor;
-            }
-        }
-        // Keep the target model's state aligned with the rendered conversation:
-        // all generated tokens, then the assistant's end-of-turn token.
-        const int64_t want = (int64_t) full.size() + (int64_t) generated.size();
-        while (model.pos < want) {
-            const size_t idx = (size_t) (model.pos - (int64_t) full.size());
-            const int32_t tok = generated[idx];
-            if (!model.forward_rows(&tok, 1, model.pos, false, err)) {
-                std::fprintf(stderr, "forward failed after generation: %s\n", err.c_str());
-                return false;
-            }
-        }
-        if (!model.forward_rows(&eos_id, 1, model.pos, false, err)) {
-            std::fprintf(stderr, "forward failed at EOS: %s\n", err.c_str());
-            return false;
-        }
-        consumed = full;
-        consumed.insert(consumed.end(), generated.begin(), generated.end());
-        consumed.push_back(eos_id);
-        if (spec_rounds > 0)
-            std::fprintf(stderr, "nemo: draft %lld rounds, %.2f of %.2f drafts accepted/round (%.2f tok/round)\n",
-                         (long long) spec_rounds, spec_rounds ? (double) spec_acc / spec_rounds : 0.0,
-                         spec_rounds ? (double) spec_req / spec_rounds : 0.0,
-                         spec_rounds ? (double) (spec_acc + spec_rounds) / spec_rounds : 0.0);
-        history.push_back({"assistant", reply});
-        if (print_newline) {
-            std::printf("\n");
-            std::fflush(stdout);
-        }
-        return true;
-    };
-
-    if (!prompt_text.empty()) {
-        if (!reset_chat_state()) return 1;
-        if (!run_chat_turn(prompt_text, true)) return 1;
-    } else {
-        if (!reset_chat_state()) return 1;
-        std::string line;
-        for (;;) {
-            std::printf("> ");
-            std::fflush(stdout);
-            if (!std::getline(std::cin, line)) break;
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line.empty()) continue;
-            if (line == "/exit" || line == "/quit") break;
-            if (line == "/clear") {
-                history.clear();
-                if (!system_prompt.empty()) history.push_back({"system", system_prompt});
-                if (!reset_chat_state()) return 1;
-                continue;
-            }
-            if (line.rfind("/system", 0) == 0) {
-                std::string s = line.size() > 7 ? line.substr(8) : std::string();
-                history.clear();
-                system_prompt = s;
-                if (!system_prompt.empty()) history.push_back({"system", system_prompt});
-                if (!reset_chat_state()) return 1;
-                continue;
-            }
-            if (!run_chat_turn(line, true)) return 1;
-        }
-    }
-    (void)rng;
-    return 0;
+    nemo::SampleOptions sopt;
+    sopt.temperature = temp;
+    sopt.greedy = temp <= 0.f;
+    sopt.top_p = top_p;
+    sopt.top_k = (float) top_k;
+    sopt.seed = seed;
+    return run_chat_mode(engine, max_new, draft_k, sopt, reasoning_effort, system_prompt,
+                         show_thinking, show_tokens, prompt_text, err);
 }
