@@ -153,6 +153,7 @@ void Model::destroy() {
     if (ids_host) { cudaFreeHost(ids_host); ids_host = nullptr; }
     if (pos_host) { cudaFreeHost(pos_host); pos_host = nullptr; }
     if (act_host) { cudaFreeHost(act_host); act_host = nullptr; }
+    if (host_map_host) { cudaFreeHost(host_map_host); host_map_host = nullptr; }
     if (swap_ev) { cudaEventDestroy(swap_ev); swap_ev = nullptr; }
     if (swap_d2h_ev) { cudaEventDestroy(swap_d2h_ev); swap_d2h_ev = nullptr; }
     if (copy_stream) { cudaStreamDestroy(copy_stream); copy_stream = nullptr; }
@@ -182,6 +183,12 @@ bool Model::load(const std::string& path, const Config& c, std::string& err) {
             return false;
         }
         cfg.m = m;
+        if (cfg.prompt_chunk < 1 || cfg.prompt_chunk > kMaxPromptRows) {
+            err = "--prompt-chunk must be 1.." + std::to_string(kMaxPromptRows);
+            return false;
+        }
+        max_rows = cfg.prompt_chunk;
+        max_pairs = max_rows * 10;
         context = cfg.context > 0 ? cfg.context : 8192;
         cfg.context = context;
 
@@ -208,20 +215,22 @@ bool Model::load(const std::string& path, const Config& c, std::string& err) {
             CUDA_CHECK(cudaHostAlloc(&p, bytes, cudaHostAllocDefault));
             return p;
         };
-        emb_host = (float*) halloc((size_t) kMaxRows * m.n_embd * 4);
-        router_logits_host = (float*) halloc((size_t) kMaxRows * m.n_experts * 4);
-        latent_host = (float*) halloc((size_t) kMaxRows * m.latent * 4);
-        expert_out_host = (float*) halloc((size_t) kMaxPairs * m.latent * 4);
+        emb_host = (float*) halloc((size_t) max_rows * m.n_embd * 4);
+        router_logits_host = (float*) halloc((size_t) max_rows * m.n_experts * 4);
+        latent_host = (float*) halloc((size_t) max_rows * m.latent * 4);
+        expert_out_host = (float*) halloc((size_t) max_pairs * m.latent * 4);
         logits_host = (float*) halloc((size_t) m.n_vocab * 4);
-        ids_host = (int32_t*) halloc((size_t) kMaxPairs * 4);
-        pos_host = (int32_t*) halloc((size_t) kMaxRows * 4);
-        act_host = (uint8_t*) halloc((size_t) kMaxRows * 8192);
+        ids_host = (int32_t*) halloc((size_t) max_pairs * 4);
+        pos_host = (int32_t*) halloc((size_t) max_rows * 4);
+        act_host = (uint8_t*) halloc((size_t) max_rows * 8192);
+        if (max_pairs > 128) host_map_host = (int32_t*) halloc((size_t) max_pairs * 4);
 
         std::fprintf(stderr, "nemo: loading dense weights...\n"); std::fflush(stderr);
         if (!load_dense()) return false;
         std::fprintf(stderr, "nemo: dense loaded (%.1f MiB)\n", (double) dense_bytes / (1 << 20)); std::fflush(stderr);
         if (!cfg.draft_dir.empty()) {
-            if (!drafter.load(cfg.draft_dir, (const uint16_t*) embed_data, head.dev, head.type, (int) context, stream, err))
+            if (!drafter.load(cfg.draft_dir, (const uint16_t*) embed_data, head.dev, head.type, (int) context, max_rows,
+                              stream, err))
                 return false;
         }
         if (!setup_scratch(err)) return false;
@@ -549,8 +558,8 @@ bool Model::setup_scratch(std::string& err) {
         kv_cache = (uint8_t*) alloc_dev((size_t) n_attn * (size_t) ctx * kv_row);
         idx_cache = (uint8_t*) alloc_dev((size_t) n_attn * (size_t) ctx * m5::kIdxRowBytes);
 
-        const size_t R = kMaxRows;
-        const size_t P = kMaxPairs;
+        const size_t R = (size_t) max_rows;
+        const size_t P = (size_t) max_pairs;
         streams = (float*) alloc_dev(R * 3 * E * 4);
         emb_dev = (float*) alloc_dev(R * E * 4);
         xa = (float*) alloc_dev(R * E * 4);
@@ -579,7 +588,7 @@ bool Model::setup_scratch(std::string& err) {
         idx_qw = (float*) alloc_dev(R * 4 * 4);
         idx_scores = (float*) alloc_dev(R * (size_t) ctx * 4);
         idx_sel = (int32_t*) alloc_dev(R * (size_t) topk * 4);
-        size_t top_scr = m5::idx_topk_scratch_bytes(kMaxRows, topk, ctx);
+        size_t top_scr = m5::idx_topk_scratch_bytes(max_rows, topk, ctx);
         idx_scratch = alloc_dev(top_scr);
         router_logits = (float*) alloc_dev(R * m.n_experts * 4);
         latent = (float*) alloc_dev(R * m.latent * 4);
@@ -603,18 +612,21 @@ bool Model::setup_scratch(std::string& err) {
             gdp_rec_in = (float*) alloc_dev((size_t) n_gdp * 16 * 16896 * 4);
             gdp_rec_ab = (float*) alloc_dev((size_t) n_gdp * 16 * 96 * 4);
         }
-        xq_bytes = bk::native_q8_1_bytes(12288, kMaxRows);
+        xq_bytes = bk::native_q8_1_bytes(12288, max_rows);
         xq = (uint8_t*) alloc_dev(xq_bytes);
-        xq_shexp = (uint8_t*) alloc_dev(bk::native_q8_1_bytes(12288, kMaxRows));
-        ex_ptr = (uint64_t*) alloc_dev(128 * 8);
-        ex_start = (int32_t*) alloc_dev(128 * 4);
+        xq_shexp = (uint8_t*) alloc_dev(bk::native_q8_1_bytes(12288, max_rows));
+        const int group_cap = std::max(128, std::min(max_pairs, (int) m.n_experts) + 2);
+        const int pair_cap = std::max(128, max_pairs);
+        ex_ptr = (uint64_t*) alloc_dev((size_t) group_cap * 8);
+        ex_start = (int32_t*) alloc_dev((size_t) group_cap * 4);
         ex_n = (int32_t*) alloc_dev(4);
-        ex_dst = (int32_t*) alloc_dev(128 * 4);
-        ex_tok = (int32_t*) alloc_dev(128 * 4);
+        ex_dst = (int32_t*) alloc_dev((size_t) pair_cap * 4);
+        ex_tok = (int32_t*) alloc_dev((size_t) pair_cap * 4);
+        if (max_pairs > 128) host_map_dev = (int32_t*) alloc_dev((size_t) max_pairs * 4);
         size_t max_ex = 1024;
         for (const auto& L : layers)
             if (L.is_moe && L.gpu_grouped_ok)
-                max_ex = std::max(max_ex, bk::native_expert_scratch_bytes(L.gpu_layout, kMaxPairs));
+                max_ex = std::max(max_ex, bk::native_expert_scratch_bytes(L.gpu_layout, max_pairs));
         ex_scratch = alloc_dev(max_ex);
         {
             size_t dummy = 0;
@@ -926,7 +938,7 @@ bool Model::settle_verify(int kept_rows, int64_t pos0, std::string& err) {
 bool Model::forward_impl(const int32_t* tokens, int rows, int64_t pos0, bool want_logits, bool verify_window,
                          bool want_argmax, int32_t* argmax_out, std::string& err) {
     try {
-        if (rows < 1 || rows > kMaxRows) throw std::runtime_error("forward_rows: bad row count");
+        if (rows < 1 || rows > max_rows) throw std::runtime_error("forward_rows: bad row count");
         const auto& m = gg.meta;
         const int E = m.n_embd;
         const int conv_cols = 16896;
@@ -1000,7 +1012,12 @@ bool Model::forward_impl(const int32_t* tokens, int rows, int64_t pos0, bool wan
                     {L.idx_k.dev, xq, idx_kw_raw, 128},
                     {L.idx_qb.dev, xq_shexp, idx_q, 512},
                 };
-                bk::native_bf16_mmvq_batch(bm, 4, E, rows, st);
+                if (rows <= kMaxRows) {
+                    bk::native_bf16_mmvq_batch(bm, 4, E, rows, st);
+                } else {
+                    for (int i = 0; i < 4; ++i)
+                        bk::native_bf16_mmvq(bm[i].w, bm[i].x_q8_1, bm[i].y, E, bm[i].n_out, rows, st);
+                }
                 CUDA_CHECK(cudaMemcpy2DAsync(idx_kw, 144 * 4, idx_kw_raw, 128 * 4, 128 * 4, rows,
                                              cudaMemcpyDeviceToDevice, st));
                 f32_gemv(L.idx_proj.dev, xa, idx_kw + 128, E, 4, rows, E, 144, st);
@@ -1157,7 +1174,7 @@ bool Model::forward_impl(const int32_t* tokens, int rows, int64_t pos0, bool wan
             if (expert_cache) {
                 uint8_t protect[512] = {};
                 uint8_t cand_seen[512] = {};
-                int cand[kMaxPairs], nc = 0;
+                int cand[kMaxPromptPairs], nc = 0;
                 for (int p = 0; p < pairs; ++p) {
                     const int e = ids_host[p];
                     ++L.use_count[(size_t) e];
@@ -1242,10 +1259,11 @@ bool Model::forward_impl(const int32_t* tokens, int rows, int64_t pos0, bool wan
             int nj = 0;
             int host_pairs = 0;
             unsigned long long host_mask0 = 0, host_mask1 = 0;
-            int job_expert[kMaxPairs];
-            basalt::kernels::cpu::ExpertJobMulti jobs[kMaxPairs];
+            basalt::kernels::cpu::ExpertJobMulti jobs[kMaxPromptPairs];
             const double t_pool0 = g_pt.on ? now_ms() : 0.0;
             bool pool_started = false;
+            bool pool_sync = false;
+            if (max_pairs > 128) std::fill_n(host_map_host, (size_t) pairs, -1);
             if (n_cpu_sel > 0) {
                 const double t_cl0 = g_pt.on ? now_ms() : 0.0;
                 const double t_cl1 = t_cl0;   // latent_host is ready: router_ids_done was copied after it
@@ -1255,17 +1273,18 @@ bool Model::forward_impl(const int32_t* tokens, int rows, int64_t pos0, bool wan
                                               act_host + (size_t) r * 8192);
                 if (g_pt.on) g_pt.quant_act += now_ms() - t_cl1;
                 const double t_jb0 = g_pt.on ? now_ms() : 0.0;
+                int last_job[512];
+                std::fill(last_job, last_job + 512, -1);
                 for (int p = 0; p < pairs; ++p) {
                     const int e = ids_host[p];
                     if (L.host_slot[(size_t) e] < 0) continue;
                     if (p < 64) host_mask0 |= 1ull << p;
                     else host_mask1 |= 1ull << (p - 64);
-                    int ji = -1;
-                    for (int j = 0; j < nj; ++j)
-                        if (job_expert[j] == e) { ji = j; break; }
-                    if (ji < 0) {
+                    if (max_pairs > 128) host_map_host[p] = host_pairs;
+                    int ji = last_job[e];
+                    if (ji < 0 || jobs[ji].nt >= basalt::kernels::cpu::MAXT) {
                         ji = nj++;
-                        job_expert[ji] = e;
+                        last_job[e] = ji;
                         auto& job = jobs[ji];
                         job = {};
                         job.blob = L.host_base + (size_t) L.host_slot[(size_t) e] * L.host_stride;
@@ -1278,7 +1297,12 @@ bool Model::forward_impl(const int32_t* tokens, int rows, int64_t pos0, bool wan
                     ++host_pairs;
                 }
                 if (g_pt.on) g_pt.job_build += now_ms() - t_jb0;
-                if (nj > 0) pool_started = pool->start_split_multi_native(L.cpu_fmt, jobs, nj);
+                if (nj > 0) {
+                    if (nj <= basalt::kernels::cpu::ExpertPool::kMaxSplitMulti)
+                        pool_started = pool->start_split_multi_native(L.cpu_fmt, jobs, nj);
+                    else
+                        pool_sync = true;
+                }
             }
 
             if (g_pt.on) {
@@ -1325,8 +1349,9 @@ bool Model::forward_impl(const int32_t* tokens, int rows, int64_t pos0, bool wan
             }
 
             const double t_gpulaunch1 = g_pt.on ? now_ms() : 0.0;
-            if (g_pt.on) g_pt.gpu_launch += t_gpulaunch1 - t_gpulaunch0;
 
+            if (g_pt.on) g_pt.gpu_launch += t_gpulaunch1 - t_gpulaunch0;
+            if (pool_sync) pool->run_split_multi_native(L.cpu_fmt, jobs, nj);
             if (pool_started) pool->finish_split_multi_native();
             const double t_pool1 = g_pt.on ? now_ms() : 0.0;
             if (g_pt.on) g_pt.cpu_pool += t_pool1 - t_pool0;
@@ -1334,8 +1359,14 @@ bool Model::forward_impl(const int32_t* tokens, int rows, int64_t pos0, bool wan
                 CUDA_CHECK(cudaMemcpyAsync(host_expert_out, expert_out_host,
                                            (size_t) host_pairs * m.latent * 4, cudaMemcpyHostToDevice, st));
             }
-            m5::latent_combine_mask(expert_out, host_expert_out, host_mask0, host_mask1, weights_dev, rows, m.n_used,
-                                    m.latent, L.routed_norm, m.rms_eps, latent_norm, st);
+            if (max_pairs > 128) {
+                CUDA_CHECK(cudaMemcpyAsync(host_map_dev, host_map_host, (size_t) pairs * 4, cudaMemcpyHostToDevice, st));
+                m5::latent_combine_map(expert_out, host_expert_out, host_map_dev, weights_dev, rows, m.n_used,
+                                       m.latent, L.routed_norm, m.rms_eps, latent_norm, st);
+            } else {
+                m5::latent_combine_mask(expert_out, host_expert_out, host_mask0, host_mask1, weights_dev, rows, m.n_used,
+                                        m.latent, L.routed_norm, m.rms_eps, latent_norm, st);
+            }
             quant(latent_norm, m.latent, rows);
             mm(L.latent_up, latent_up_out);
             if (g_pt.on) g_pt.result_merge += now_ms() - t_pool1;

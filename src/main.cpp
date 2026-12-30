@@ -249,6 +249,7 @@ int main(int argc, char** argv) {
         else if (a == "--tokens") tokens_arg = next();
         else if (a == "-n" || a == "--predict" || a == "--max-tokens") { max_new = std::stoi(next()); max_new_set = true; }
         else if (a == "--ctx") cfg.context = std::stoll(next());
+        else if (a == "--prompt-chunk") cfg.prompt_chunk = std::stoi(next());
         else if (a == "--ram-gb") cfg.ram_budget = (size_t) (std::stod(next()) * (1ull << 30));
         else if (a == "--vram-gb") cfg.vram_budget = (size_t) (std::stod(next()) * (1ull << 30));
         else if (a == "--temp") temp = std::stof(next());
@@ -278,6 +279,7 @@ int main(int argc, char** argv) {
                 "  --tokens A,B,C         raw completion from token ids\n"
                 "  -n, --max-tokens N     max generated tokens (raw default 16, chat 512, server uncapped)\n"
                 "  --ctx N                context length (default 8192)\n"
+                "  --prompt-chunk N       prompt chunk rows (default 64, max 320)\n"
                 "  --chat                 chat mode (interactive, or one-shot with -p)\n"
                 "  --system TEXT          default system prompt for chat\n"
                 "  --reasoning-effort E   low | high (default) | max (also accepts medium/xhigh)\n"
@@ -309,6 +311,10 @@ int main(int argc, char** argv) {
     }
     if (port <= 0 || port > 65535) { std::fprintf(stderr, "invalid --port %d\n", port); return 2; }
     if (cfg.context <= 0) cfg.context = 8192;
+    if (cfg.prompt_chunk < 1 || cfg.prompt_chunk > nemo::Model::kMaxPromptRows) {
+        std::fprintf(stderr, "--prompt-chunk must be 1..%d\n", nemo::Model::kMaxPromptRows);
+        return 2;
+    }
     const bool have_prompt = !prompt_text.empty() || !tokens_arg.empty();
     if (serve && have_prompt) {
         std::fprintf(stderr, "error: --serve cannot be combined with -p/--prompt or --tokens\n");
@@ -382,8 +388,8 @@ int main(int argc, char** argv) {
 
     auto forward_prompt_chunks = [&](const int32_t* tokens, size_t count, int64_t pos0,
                                      bool want_logits) -> bool {
-        for (size_t off = 0; off < count; off += (size_t) nemo::Model::kMaxRows) {
-            const int rows = (int) std::min((size_t) nemo::Model::kMaxRows, count - off);
+        for (size_t off = 0; off < count; off += (size_t) model.max_rows) {
+            const int rows = (int) std::min((size_t) model.max_rows, count - off);
             const bool last = (off + (size_t) rows == count);
             if (!model.forward_rows(tokens + off, rows, pos0 + (int64_t) off, want_logits && last, err)) {
                 std::fprintf(stderr, "forward failed at pos %lld: %s\n", (long long) (pos0 + off), err.c_str());
@@ -395,8 +401,8 @@ int main(int argc, char** argv) {
 
     auto forward_prompt_chunks_argmax = [&](const int32_t* tokens, size_t count, int64_t pos0,
                                             int32_t& next) -> bool {
-        for (size_t off = 0; off < count; off += (size_t) nemo::Model::kMaxRows) {
-            const int rows = (int) std::min((size_t) nemo::Model::kMaxRows, count - off);
+        for (size_t off = 0; off < count; off += (size_t) model.max_rows) {
+            const int rows = (int) std::min((size_t) model.max_rows, count - off);
             const bool last = (off + (size_t) rows == count);
             if (last) {
                 if (!model.forward_rows_argmax(tokens + off, rows, pos0 + (int64_t) off, next, err)) {

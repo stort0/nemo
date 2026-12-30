@@ -40,7 +40,7 @@ struct Options {
     int spec = 3;
     int runs = 5;
     int warmup = 1;
-    int prompt_chunk = 8;
+    int prompt_chunk = 64;
     size_t ram_gb = 0;
     size_t vram_gb = 0;
     bool profile = false;
@@ -56,7 +56,7 @@ void usage(const char* a0) {
         "  --draft DIR        DFlash2 drafter directory (enables speculative decoding with --spec > 0)\n"
         "  --runs N           measured repetitions (default 5)\n"
         "  --warmup N         warmup repetitions (default 1)\n"
-        "  --prompt-chunk N   prompt chunk size (default 8, max 8)\n"
+        "  --prompt-chunk N   prompt chunk size (default 64, max 320)\n"
         "  --ram-gb N         host expert RAM budget in GiB\n"
         "  --vram-gb N        VRAM budget in GiB\n"
         "  --inputs LIST      comma-separated: prose,code,structured (default all)\n"
@@ -208,8 +208,8 @@ bool generate(Model& model, basalt::program::Tokenizer& tok, const std::vector<i
     auto t0 = std::chrono::steady_clock::now();
     if (!model.reset_state(err)) return false;
     int32_t first = 0;
-    for (size_t off = 0; off < prompt.size(); off += (size_t) Model::kMaxRows) {
-        const int rows = (int) std::min<size_t>((size_t) Model::kMaxRows, prompt.size() - off);
+    for (size_t off = 0; off < prompt.size(); off += (size_t) model.max_rows) {
+        const int rows = (int) std::min<size_t>((size_t) model.max_rows, prompt.size() - off);
         const bool last = (off + (size_t) rows == prompt.size());
         if (last) {
             if (!model.forward_rows_argmax(prompt.data() + off, rows, (int64_t) off, first, err)) return false;
@@ -343,8 +343,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "invalid benchmark parameters\n");
         return 2;
     }
-    if (o.prompt_chunk < 1 || o.prompt_chunk > Model::kMaxRows) {
-        std::fprintf(stderr, "--prompt-chunk must be 1..%d\n", Model::kMaxRows);
+    if (o.prompt_chunk < 1 || o.prompt_chunk > Model::kMaxPromptRows) {
+        std::fprintf(stderr, "--prompt-chunk must be 1..%d\n", Model::kMaxPromptRows);
         return 2;
     }
     if (o.spec < 0 || o.spec > DraftModel::kMaxDrafts) {
@@ -377,6 +377,7 @@ int main(int argc, char** argv) {
 
     Config cfg;
     cfg.context = o.ctx;
+    cfg.prompt_chunk = o.prompt_chunk;
     if (o.ram_gb) cfg.ram_budget = o.ram_gb;
     if (o.vram_gb) cfg.vram_budget = o.vram_gb;
     if (!o.draft_dir.empty() && o.spec > 0) cfg.draft_dir = o.draft_dir;

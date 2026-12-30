@@ -115,7 +115,7 @@ public:
     // Loads the safetensors drafter; must be called after the target head and
     // embedding table are available. Matrices are quantized to Q8_0.
     bool load(const std::string& dir, const uint16_t* target_embed, const void* target_head, int target_head_type,
-              int context, cudaStream_t stream, std::string& err);
+              int context, int max_rows, cudaStream_t stream, std::string& err);
 
     // Projects target tap rows ([rows][kTaps*H] fp32 at positions pos0 ..) into
     // every draft layer's K/V ring.
@@ -129,6 +129,7 @@ public:
 
 private:
     void* alloc_dev(size_t bytes);
+    int max_rows_ = 0;
 };
 
 }  // namespace nemo

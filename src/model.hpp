@@ -91,14 +91,18 @@ struct Config {
     int64_t context = 8192;
     size_t ram_budget = 0;
     size_t vram_budget = 0;  // 0: use free device memory
+    int prompt_chunk = 64;   // rows processed per prompt forward chunk (default 64)
     std::string draft_dir;   // optional DFlash2 drafter directory
 };
 
 class Model {
 public:
-    static constexpr int kMaxRows = 8;
-    static constexpr int kMaxPairs = kMaxRows * 10;
+    static constexpr int kMaxRows = 8;              // decode / verify window rows
+    static constexpr int kMaxPromptRows = 320;      // maximum prefill chunk rows
+    static constexpr int kMaxPromptPairs = kMaxPromptRows * 10;
     Config cfg;
+    int max_rows = kMaxRows;
+    int max_pairs = kMaxRows * 10;
     bool expert_cache = true;
     int cache_threshold = 2;
     int cache_max_swaps = 6;
@@ -186,6 +190,8 @@ public:
     int32_t* ids_host = nullptr;
     int32_t* pos_host = nullptr;
     uint8_t* act_host = nullptr;
+    int32_t* host_map_host = nullptr;  // pinned slot -> host expert output row map (chunks above 128 pairs)
+    int32_t* host_map_dev = nullptr;
 
     basalt::kernels::cpu::ExpertPool* pool = nullptr;
     int pool_workers = 8;

@@ -143,10 +143,10 @@ index 189b9927c..fef1e4b25 100644
  __device__ __forceinline__ int8_t q8_1_quant(const float xi, const float d, const float amax) {
      if (amax == 0.0f) return 0;
 diff --git a/include/basalt/models/mistral5/kernels.hpp b/include/basalt/models/mistral5/kernels.hpp
-index 7ca8f8289..d0b79d2da 100644
+index 7ca8f8289..21c1be444 100644
 --- a/include/basalt/models/mistral5/kernels.hpp
 +++ b/include/basalt/models/mistral5/kernels.hpp
-@@ -56,6 +56,10 @@ void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void*
+@@ -56,6 +56,14 @@ void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void*
  /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
  void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                      void* stream);
@@ -154,6 +154,10 @@ index 7ca8f8289..d0b79d2da 100644
 +/// popcount(mask bits below p) instead of e + p. Same slot order and bits as latent_combine on the assembled rows.
 +void latent_combine_mask(const float* e, const float* eh, unsigned long long m0, unsigned long long m1, const float* w,
 +                         int rows, int k, int width, const float* norm, float eps, float* out, void* stream);
++/// latent_combine with a device map of length rows * k: map[p] >= 0 reads slot p from `eh` at row map[p], else from
++/// `e` at row p. Same slot order and bits as latent_combine on the assembled rows.
++void latent_combine_map(const float* e, const float* eh, const int32_t* map, const float* w, int rows, int k, int width,
++                        const float* norm, float eps, float* out, void* stream);
  /// y = a + b over n values.
  void add(const float* a, const float* b, float* y, int64_t n, void* stream);
  /// lo[i] = bf16(x[i] - hi[i]) in place over hi[i] = bf16(x[i]): x's BF16 split hi + lo (about 16 significant bits), for
@@ -2857,7 +2861,7 @@ index cfe080b53..d487ebc34 100644
  // that takes the host's rows back (basalt/models/mistral5/kernels.hpp).
  #include "basalt/models/mistral5/kernels.hpp"
 diff --git a/src/models/mistral5/kernels/ops.cu b/src/models/mistral5/kernels/ops.cu
-index c0cc4ae15..59246f58d 100644
+index c0cc4ae15..0a3e0f630 100644
 --- a/src/models/mistral5/kernels/ops.cu
 +++ b/src/models/mistral5/kernels/ops.cu
 @@ -1,3 +1,4 @@
@@ -2880,7 +2884,7 @@ index c0cc4ae15..59246f58d 100644
      bk::pdl_wait();
      // Ten experts at width 768 fill three columns per thread. Keep their weighted sums
      // through the norm reduction, in the same column and slot order for every row count.
-@@ -133,7 +136,26 @@ __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* _
+@@ -133,7 +136,74 @@ __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* _
          const int i = threadIdx.x + c * kThreads;
          float ev[kMaxSlots];
  #pragma unroll
@@ -2905,10 +2909,58 @@ index c0cc4ae15..59246f58d 100644
 +                ev[j] = 0.f;
 +            }
 +        }
++        float v = 0.f;
++#pragma unroll
++        for (int j = 0; j < kMaxSlots; ++j)
++            if (j < k) v += wj[j] * ev[j];
++        if constexpr (Full) saved[c] = v;
++        else o[i] = v;
++        ss += v * v;
++    }
++    const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
++    for (int c = 0; c < count; ++c) {
++        const int i = threadIdx.x + c * kThreads;
++        o[i] = (Full ? saved[c] : o[i]) * inv * norm[i];
++    }
++}
++
++template <bool Full>
++__global__ void __launch_bounds__(kThreads) latent_combine_map_kernel(const float* __restrict__ e,
++                                                                       const float* __restrict__ w, int k, int width,
++                                                                       const float* __restrict__ norm, float eps,
++                                                                       float* __restrict__ out,
++                                                                       const float* __restrict__ eh,
++                                                                       const int32_t* __restrict__ map) {
++    bk::pdl_wait();
++    if constexpr (Full) k = 10, width = 3 * kThreads;
++    const int count = Full ? 3 : (width + kThreads - 1 - (int) threadIdx.x) / kThreads;
++    float saved[3];
++    const int r = blockIdx.x;
++    float* o = out + (size_t) r * width;
++    float wj[kMaxSlots];
++    int slot[kMaxSlots];
++#pragma unroll
++    for (int j = 0; j < kMaxSlots; ++j) {
++        wj[j] = j < k ? w[(size_t) r * k + j] : 0.f;
++        slot[j] = j < k ? map[(size_t) r * k + j] : -1;
++    }
++    float ss = 0.f;
++    for (int c = 0; c < count; ++c) {
++        const int i = threadIdx.x + c * kThreads;
++        float ev[kMaxSlots];
++#pragma unroll
++        for (int j = 0; j < kMaxSlots; ++j) {
++            if (j < k) {
++                const int p = r * k + j;
++                ev[j] = slot[j] >= 0 ? eh[(size_t) slot[j] * width + i] : e[(size_t) p * width + i];
++            } else {
++                ev[j] = 0.f;
++            }
++        }
          float v = 0.f;
  #pragma unroll
          for (int j = 0; j < kMaxSlots; ++j)
-@@ -780,10 +802,25 @@ void latent_combine(const float* e, const float* w, int rows, int k, int width,
+@@ -780,10 +850,39 @@ void latent_combine(const float* e, const float* w, int rows, int k, int width,
      if (rows <= 0) return;
      if (k > kMaxSlots) throw std::runtime_error("mistral5 latent_combine: more than 16 slots a row");
      auto kernel = k == 10 && width == 3 * kThreads ? latent_combine_kernel<true> : latent_combine_kernel<false>;
@@ -2930,6 +2982,20 @@ index c0cc4ae15..59246f58d 100644
 +                       k, width, norm, eps, out, eh, m0, m1);
 +    }
 +    check("latent_combine_mask");
++}
++
++void latent_combine_map(const float* e, const float* eh, const int32_t* map, const float* w, int rows, int k, int width,
++                        const float* norm, float eps, float* out, void* stream) {
++    if (rows <= 0) return;
++    if (k > kMaxSlots) throw std::runtime_error("mistral5 latent_combine: more than 16 slots a row");
++    if (k == 10 && width == 3 * kThreads) {
++        bk::launch_pdl(latent_combine_map_kernel<true>, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k,
++                       width, norm, eps, out, eh, map);
++    } else {
++        bk::launch_pdl(latent_combine_map_kernel<false>, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k,
++                       width, norm, eps, out, eh, map);
++    }
++    check("latent_combine_map");
 +}
 +
  void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream) {

@@ -175,9 +175,10 @@ void* DraftModel::alloc_dev(size_t bytes) {
 }
 
 bool DraftModel::load(const std::string& dir, const uint16_t* target_embed, const void* target_head,
-                      int target_head_type, int context, cudaStream_t stream, std::string& err) {
+                      int target_head_type, int context, int max_rows, cudaStream_t stream, std::string& err) {
     (void) stream;
     try {
+        max_rows_ = std::max(1, max_rows);
         const std::string path = dir + "/model.safetensors";
         const int fd = open(path.c_str(), O_RDONLY);
         if (fd < 0) { err = "cannot open " + path; return false; }
@@ -292,18 +293,20 @@ bool DraftModel::load(const std::string& dir, const uint16_t* target_embed, cons
         }
 
         // Scratch.
-        const size_t tap_elems = (size_t) 8 * kTaps * kHidden;
+        const size_t tap_elems = (size_t) max_rows_ * kTaps * kHidden;
+        const size_t pos_cap = (size_t) std::max(max_rows_, kBlock);
         tap_buf = (float*) alloc_dev(tap_elems * 4);
-        ctx_fc = (float*) alloc_dev((size_t) 8 * kHidden * 4);
-        ctx_norm = (float*) alloc_dev((size_t) 8 * kHidden * 4);
-        ctx_k = (float*) alloc_dev((size_t) 8 * kvdim * 4);
-        ctx_v = (float*) alloc_dev((size_t) 8 * kvdim * 4);
-        pos3 = (int32_t*) alloc_dev((size_t) kBlock * 3 * 4);
+        ctx_fc = (float*) alloc_dev((size_t) max_rows_ * kHidden * 4);
+        ctx_norm = (float*) alloc_dev((size_t) max_rows_ * kHidden * 4);
+        ctx_k = (float*) alloc_dev((size_t) max_rows_ * kvdim * 4);
+        ctx_v = (float*) alloc_dev((size_t) max_rows_ * kvdim * 4);
+        pos3 = (int32_t*) alloc_dev(pos_cap * 3 * 4);
 
-        const size_t xq_a = bk::native_q8_1_bytes(kTaps * kHidden, 8);
+        const size_t xq_a = bk::native_q8_1_bytes(kTaps * kHidden, max_rows_);
         const size_t xq_b = bk::native_q8_1_bytes(kFfn, kBlock);
         const size_t xq_c = bk::native_q8_1_bytes(kHidden, kBlock);
-        xq_bytes = std::max({xq_a, xq_b, xq_c});
+        const size_t xq_d = bk::native_q8_1_bytes(kHidden, max_rows_);
+        xq_bytes = std::max({xq_a, xq_b, xq_c, xq_d});
         xq = (uint8_t*) alloc_dev(xq_bytes);
 
         x = (float*) alloc_dev((size_t) kBlock * kHidden * 4);
@@ -332,12 +335,12 @@ bool DraftModel::load(const std::string& dir, const uint16_t* target_embed, cons
 
         cuda_chk(cudaMallocHost((void**) &ids_host, (size_t) kMaxDrafts * 4), "draft host alloc");
         cuda_chk(cudaMallocHost((void**) &conf_host, (size_t) kMaxDrafts * 4), "draft host alloc");
-        cuda_chk(cudaMallocHost((void**) &pos_host, (size_t) kBlock * 3 * 4), "draft host alloc");
+        cuda_chk(cudaMallocHost((void**) &pos_host, pos_cap * 3 * 4), "draft host alloc");
         cuda_chk(cudaMallocHost((void**) &block_pos_host, (size_t) kBlock * 3 * 4), "draft host alloc");
         cuda_chk(cudaMallocHost((void**) &tok_host, (size_t) kBlock * 4), "draft host alloc");
         cuda_chk(cudaMallocHost((void**) &emb_host, (size_t) kBlock * kHidden * 4), "draft host alloc");
 
-        scratch_bytes = (size_t) tap_elems * 4 + (size_t) 8 * kHidden * 8 + (size_t) 8 * kvdim * 8 +
+        scratch_bytes = (size_t) tap_elems * 4 + (size_t) max_rows_ * kHidden * 8 + (size_t) max_rows_ * kvdim * 8 +
                         (size_t) kBlock * (8 * kHidden + kDyn + qdim * 3 + kvdim * 2 + 3 * kFfn) * 4 +
                         (size_t) kMaxDrafts * (kVocab + kHidden + 2 * kRank) * 4;
         active = true;
@@ -356,9 +359,17 @@ bool DraftModel::commit_taps(const float* taps_dev, int rows, int64_t pos0, cuda
     if (!active || rows <= 0) return true;
     try {
         const double tc0 = g_dt.on ? dn_ms() : 0.0;
-        if (rows > 8) throw std::runtime_error("commit_taps: too many rows");
+        if (rows > max_rows_) throw std::runtime_error("commit_taps: too many rows");
+        auto gemm_rows = [&](const Mat& m, const uint8_t* xq_ptr, float* y, int n_in, int n_out) {
+            const size_t xstride = bk::native_q8_1_bytes(n_in, 1);
+            for (int c0 = 0; c0 < rows; c0 += 16) {
+                const int n = std::min(16, rows - c0);
+                draft_q8_gemm(m.dev, xq_ptr + (size_t) c0 * xstride, y + (size_t) c0 * n_out, n_in, n_out, n,
+                              stream);
+            }
+        };
         bk::native_quantize_q8_1(taps_dev, xq, kTaps * kHidden, rows, stream);
-        draft_q8_gemm(fc.dev, xq, ctx_fc, kTaps * kHidden, kHidden, rows, stream);
+        gemm_rows(fc, xq, ctx_fc, kTaps * kHidden, kHidden);
         bk::rms_norm_rows(ctx_fc, hidden_norm, ctx_norm, rows, kHidden, kEps, stream);
         bk::native_quantize_q8_1(ctx_norm, xq, kHidden, rows, stream);
         for (int t = 0; t < rows; ++t)
@@ -368,8 +379,8 @@ bool DraftModel::commit_taps(const float* taps_dev, int rows, int64_t pos0, cuda
         const int kvdim = kKvHeads * kHeadDim;
         for (int l = 0; l < kLayers; ++l) {
             Layer& L = layers[l];
-            draft_q8_gemm(L.k.dev, xq, ctx_k, kHidden, kvdim, rows, stream);
-            draft_q8_gemm(L.v.dev, xq, ctx_v, kHidden, kvdim, rows, stream);
+            gemm_rows(L.k, xq, ctx_k, kHidden, kvdim);
+            gemm_rows(L.v, xq, ctx_v, kHidden, kvdim);
             draft_attn_prep(nullptr, ctx_k, ctx_v, nullptr, L.k_norm, rows, 0, kKvHeads, pos3, pos0, L.ring_cap,
                             l != kLayers - 1, kTheta, kEps, nullptr, L.ring_k, L.ring_v, stream);
         }

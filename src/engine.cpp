@@ -99,8 +99,8 @@ bool Engine::generate(const std::vector<int32_t>& prompt, int max_new, int spec_
     auto t0 = std::chrono::steady_clock::now();
     if (!model.reset_state(err)) return false;
     int32_t first = 0;
-    for (size_t off = 0; off < prompt.size(); off += (size_t) Model::kMaxRows) {
-        const int rows = (int) std::min<size_t>((size_t) Model::kMaxRows, prompt.size() - off);
+    for (size_t off = 0; off < prompt.size(); off += (size_t) model.max_rows) {
+        const int rows = (int) std::min<size_t>((size_t) model.max_rows, prompt.size() - off);
         const bool last = (off + (size_t) rows == prompt.size());
         if (last) {
             if (greedy) {
