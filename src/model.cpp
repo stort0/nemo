@@ -1,5 +1,6 @@
 #include "model.hpp"
 
+#include "cuda_util.hpp"
 #include "nemo_ops.hpp"
 
 #include "basalt/kernels/expert_plan.hpp"
@@ -34,7 +35,7 @@ struct PhaseTiming {
     double router = 0, swaps = 0, cpu_prep = 0, gpu_launch = 0, cpu_pool = 0, result_merge = 0;
     double final_sync = 0, verify_head = 0, settle_commit = 0, settle_taps = 0, total = 0;
     double cache_lookup = 0, copy_latent = 0, quant_act = 0, job_build = 0;
-    int64_t calls = 0, rows = 0, cpu_jobs = 0, gpu_jobs = 0, swaps_n = 0;
+    int64_t calls = 0, rows = 0, cpu_jobs = 0, gpu_jobs = 0, late_jobs = 0, swaps_n = 0;
     bool on = false;
 };
 static PhaseTiming g_pt;
@@ -42,54 +43,21 @@ static bool g_pt_init = []() {
     g_pt.on = std::getenv("NEMO_TIMING") != nullptr;
     return true;
 }();
-static inline double now_ms() {
-    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
 static void print_phase_timing() {
     if (!g_pt.on || !g_pt.calls) return;
     std::fprintf(stderr,
                  "TIMING calls=%lld rows=%lld total=%.1fms | router=%.1f swaps=%.1f(n=%lld) cpu_prep=%.1f "
                  "gpu_launch=%.1f cpu_pool=%.1f result=%.1f final_sync=%.1f verify_head=%.1f "
                  "settle_commit=%.1f settle_taps=%.1f cache=%.1f copy_lat=%.1f qact=%.1f jobs=%.1f | "
-                 "cpu_jobs=%lld gpu_jobs=%lld\n",
+                 "cpu_jobs=%lld gpu_jobs=%lld late_jobs=%lld\n",
                  (long long) g_pt.calls, (long long) g_pt.rows, g_pt.total, g_pt.router, g_pt.swaps,
                  (long long) g_pt.swaps_n, g_pt.cpu_prep, g_pt.gpu_launch, g_pt.cpu_pool, g_pt.result_merge,
                  g_pt.final_sync, g_pt.verify_head, g_pt.settle_commit, g_pt.settle_taps,
                  g_pt.cache_lookup, g_pt.copy_latent, g_pt.quant_act, g_pt.job_build,
-                 (long long) g_pt.cpu_jobs, (long long) g_pt.gpu_jobs);
+                 (long long) g_pt.cpu_jobs, (long long) g_pt.gpu_jobs, (long long) g_pt.late_jobs);
 }
 
 namespace {
-
-void cuda_check(cudaError_t e, const char* what) {
-    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
-}
-
-#define CUDA_CHECK(expr) cuda_check((expr), #expr)
-
-static inline void event_sync_spin(cudaEvent_t ev) {
-    cudaError_t e;
-    while ((e = cudaEventQuery(ev)) == cudaErrorNotReady) {
-#if defined(__x86_64__) || defined(__i386__)
-        __builtin_ia32_pause();
-#else
-        std::this_thread::yield();
-#endif
-    }
-    cuda_check(e, "event_sync_spin");
-}
-
-static inline void stream_sync_spin(cudaStream_t st) {
-    cudaError_t e;
-    while ((e = cudaStreamQuery(st)) == cudaErrorNotReady) {
-#if defined(__x86_64__) || defined(__i386__)
-        __builtin_ia32_pause();
-#else
-        std::this_thread::yield();
-#endif
-    }
-    cuda_check(e, "stream_sync_spin");
-}
 
 bool ends_with(const std::string& s, const std::string& suffix) {
     return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
@@ -122,11 +90,9 @@ Model::~Model() { destroy(); }
 
 void Model::destroy() {
     print_phase_timing();
-    if (copy_stream) { (void) cudaStreamSynchronize(copy_stream); }
-    if (latent_ev) { cudaEventDestroy(latent_ev); latent_ev = nullptr; }
-    if (latent_copy_done) { cudaEventDestroy(latent_copy_done); latent_copy_done = nullptr; }
-    if (router_ev) { cudaEventDestroy(router_ev); router_ev = nullptr; }
-    if (router_ids_done) { cudaEventDestroy(router_ids_done); router_ids_done = nullptr; }
+    for (cudaStream_t cs : {copy_stream, expert_stream, evict_stream}) if (cs) (void) cudaStreamSynchronize(cs);
+    if (router_done) { cudaEventDestroy(router_done); router_done = nullptr; }
+    destroy_stream();
     drafter.destroy();
     if (verify_argmax_host) { cudaFreeHost(verify_argmax_host); verify_argmax_host = nullptr; }
     if (argmax_host) { cudaFreeHost(argmax_host); argmax_host = nullptr; }
@@ -155,8 +121,9 @@ void Model::destroy() {
     if (act_host) { cudaFreeHost(act_host); act_host = nullptr; }
     if (host_map_host) { cudaFreeHost(host_map_host); host_map_host = nullptr; }
     if (swap_ev) { cudaEventDestroy(swap_ev); swap_ev = nullptr; }
-    if (swap_d2h_ev) { cudaEventDestroy(swap_d2h_ev); swap_d2h_ev = nullptr; }
-    if (copy_stream) { cudaStreamDestroy(copy_stream); copy_stream = nullptr; }
+    for (auto& L : layers)
+        if (L.left) { cudaEventDestroy(L.left); L.left = nullptr; }
+    for (cudaStream_t* cs : {&copy_stream, &expert_stream, &evict_stream}) if (*cs) { cudaStreamDestroy(*cs); *cs = nullptr; }
     if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
 }
 
@@ -202,12 +169,9 @@ bool Model::load(const std::string& path, const Config& c, std::string& err) {
 
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         CUDA_CHECK(cudaEventCreateWithFlags(&swap_ev, cudaEventDisableTiming));
-        CUDA_CHECK(cudaEventCreateWithFlags(&swap_d2h_ev, cudaEventDisableTiming));
-        CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
-        CUDA_CHECK(cudaEventCreateWithFlags(&latent_ev, cudaEventDisableTiming));
-        CUDA_CHECK(cudaEventCreateWithFlags(&latent_copy_done, cudaEventDisableTiming));
-        CUDA_CHECK(cudaEventCreateWithFlags(&router_ev, cudaEventDisableTiming));
-        CUDA_CHECK(cudaEventCreateWithFlags(&router_ids_done, cudaEventDisableTiming));
+        for (cudaStream_t* cs : {&copy_stream, &expert_stream, &evict_stream})
+            CUDA_CHECK(cudaStreamCreateWithFlags(cs, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&router_done, cudaEventDisableTiming));
 
         // Pinned host buffers.
         auto halloc = [&](size_t bytes) -> void* {
@@ -234,6 +198,7 @@ bool Model::load(const std::string& path, const Config& c, std::string& err) {
                 return false;
         }
         if (!setup_scratch(err)) return false;
+        setup_stream();
         std::fprintf(stderr, "nemo: scratch ready\n"); std::fflush(stderr);
         if (!setup_experts(path, err)) return false;
         std::fprintf(stderr, "nemo: experts ready\n"); std::fflush(stderr);
@@ -241,9 +206,11 @@ bool Model::load(const std::string& path, const Config& c, std::string& err) {
         const int hc = (int) std::thread::hardware_concurrency();
         pool_workers = hc > 2 ? hc - 2 : std::max(1, hc);
         if (const char* e = std::getenv("NEMO_POOL_WORKERS")) pool_workers = std::max(1, std::atoi(e));
-        if (const char* e = std::getenv("NEMO_CACHE_THRESHOLD")) cache_threshold = std::atoi(e);
         if (const char* e = std::getenv("NEMO_CACHE_SWAPS")) cache_max_swaps = std::atoi(e);
-        if (const char* e = std::getenv("NEMO_CACHE_SWAPS_BATCH")) cache_max_swaps_batch = std::atoi(e);
+        if (const char* e = std::getenv("NEMO_STREAM_SWAPS")) stream_max_swaps = std::atoi(e);
+        if (const char* e = std::getenv("NEMO_DRAFT_REACH")) drafter.min_reach = (float) std::atof(e);
+        if (const char* e = std::getenv("NEMO_HEAT_HALF_LIFE")) heat_half_life = std::max(1.0, std::atof(e));
+        if (const char* e = std::getenv("NEMO_PCIE_SHARE")) pcie_share = std::clamp((float) std::atof(e), 0.f, 1.f);
         pool = new basalt::kernels::cpu::ExpertPool(pool_workers);
         std::fprintf(stderr, "nemo: cpu pool ready (%d workers)\n", pool->workers()); std::fflush(stderr);
         if (!reset_state(err)) return false;
@@ -555,7 +522,9 @@ bool Model::setup_scratch(std::string& err) {
         const size_t kv_row = m5::kv_row_bytes(m5::KvFmt::Bf16);
         gdp_state = (float*) alloc_dev((size_t) n_gdp * 24 * 64 * 128 * 4);
         gdp_conv = (float*) alloc_dev((size_t) n_gdp * 3 * 16896 * 4);
-        kv_cache = (uint8_t*) alloc_dev((size_t) n_attn * (size_t) ctx * kv_row);
+        kv_pos_bytes = (size_t) n_attn * kv_row;
+        kv_cache = (uint8_t*) alloc_dev((size_t) ctx * kv_pos_bytes);
+        kv_rows = std::min<int64_t>(ctx, kKvStep);
         idx_cache = (uint8_t*) alloc_dev((size_t) n_attn * (size_t) ctx * m5::kIdxRowBytes);
 
         const size_t R = (size_t) max_rows;
@@ -588,6 +557,7 @@ bool Model::setup_scratch(std::string& err) {
         idx_qw = (float*) alloc_dev(R * 4 * 4);
         idx_scores = (float*) alloc_dev(R * (size_t) ctx * 4);
         idx_sel = (int32_t*) alloc_dev(R * (size_t) topk * 4);
+        attn_scratch = alloc_dev(m5::attn_scratch_bytes(kSplitAttnRows, 16, topk, ctx));
         size_t top_scr = m5::idx_topk_scratch_bytes(max_rows, topk, ctx);
         idx_scratch = alloc_dev(top_scr);
         router_logits = (float*) alloc_dev(R * m.n_experts * 4);
@@ -627,6 +597,7 @@ bool Model::setup_scratch(std::string& err) {
         for (const auto& L : layers)
             if (L.is_moe && L.gpu_grouped_ok)
                 max_ex = std::max(max_ex, bk::native_expert_scratch_bytes(L.gpu_layout, max_pairs));
+        ex_scratch_bytes = max_ex;
         ex_scratch = alloc_dev(max_ex);
         {
             size_t dummy = 0;
@@ -702,7 +673,8 @@ bool Model::setup_experts(const std::string& path, std::string& err) {
                 host_experts_registered = true;
             } else {
                 (void) cudaGetLastError();
-                std::fprintf(stderr, "nemo: warning: cudaHostRegister failed (expert swap copies will be slower)\n");
+                std::fprintf(stderr, "nemo: warning: cudaHostRegister failed (expert copies will be slower)\n");
+                stream_rows = 0;
             }
             std::fflush(stderr);
         }
@@ -713,6 +685,21 @@ bool Model::setup_experts(const std::string& path, std::string& err) {
             uint8_t* dst;
             bool vram;
         };
+        // Slots in the part of the KV memory that is not needed yet, from its end down, in turn for each layer.
+        std::vector<std::vector<uint8_t*>> lent(layers.size());
+        uint8_t* const kv_top = kv_cache + (size_t) context * kv_pos_bytes;
+        uint8_t* const kv_low = kv_cache + (size_t) kv_rows * kv_pos_bytes;
+        for (uint8_t* at = kv_top; expert_cache;) {
+            uint8_t* const before = at;
+            for (size_t i = 0; i < layers.size(); ++i) {
+                const Layer& L = layers[i];
+                if (!L.is_moe || L.n_vram + (int) lent[i].size() + m.n_used * kMaxRows >= m.n_experts || at < kv_low + L.vram_stride) continue;
+                at -= L.vram_stride;
+                lent[i].push_back(at);
+            }
+            if (at == before) break;
+        }
+
         std::vector<CopySeg> segs;
         segs.reserve((size_t) n_moe * 2 * (size_t) m.n_experts);
         size_t voff = 0, hoff = 0;
@@ -722,8 +709,10 @@ bool Model::setup_experts(const std::string& path, std::string& err) {
             const std::string p = "blk." + std::to_string(L.index) + ".";
             const TensorInfo* up_t = gg.find(p + "ffn_up_exps.weight");
             const TensorInfo* dn_t = gg.find(p + "ffn_down_exps.weight");
-            L.vram_base = (uint8_t*) vram_expert_arena + voff;
+            uint8_t* const vram_base = (uint8_t*) vram_expert_arena + voff;
+            const int n_lent = (int) lent[i].size();
             L.host_base = host_experts + hoff;
+            L.lent = lent[i];
 
             // Keep the experts the router is most likely to pick in VRAM. Use
             // a calibrated popularity ranking when available, otherwise the
@@ -735,23 +724,22 @@ bool Model::setup_experts(const std::string& path, std::string& err) {
                 return L.router_bias_host[(size_t) a] > L.router_bias_host[(size_t) b];
             });
             L.host_slot.assign((size_t) m.n_experts, -1);
-            L.vram_slot.assign((size_t) m.n_experts, -1);
-            L.spare_vram_slot = L.n_vram;
+            L.spare = vram_base + (size_t) L.n_vram * L.vram_stride;
+            L.free_host.clear();
+            for (int h = m.n_experts - L.n_vram - n_lent; h < m.n_experts - L.n_vram; ++h) L.free_host.push_back(h);
             L.blob_table_host.assign((size_t) m.n_experts, 0);
-            L.use_count.assign((size_t) m.n_experts, 0);
-            L.last_use.assign((size_t) m.n_experts, 0);
+            L.heat.assign((size_t) m.n_experts, 0);
+            CUDA_CHECK(cudaEventCreateWithFlags(&L.left, cudaEventDisableTiming));
             for (int r = 0; r < m.n_experts; ++r) {
                 const int e = rank[(size_t) r];
                 uint8_t* dst;
                 bool is_vram;
-                if (r < L.n_vram) {
-                    const int slot = r;
-                    dst = L.vram_base + (size_t) slot * L.vram_stride;
-                    L.vram_slot[(size_t) e] = slot;
+                if (r < L.n_vram + n_lent) {
+                    dst = r < L.n_vram ? vram_base + (size_t) r * L.vram_stride : lent[i][(size_t) (r - L.n_vram)];
                     L.blob_table_host[(size_t) e] = (uint64_t) (uintptr_t) dst;
                     is_vram = true;
                 } else {
-                    const int h = r - L.n_vram;
+                    const int h = r - L.n_vram - n_lent;
                     dst = L.host_base + (size_t) h * L.host_stride;
                     L.host_slot[(size_t) e] = h;
                     L.blob_table_host[(size_t) e] = 0;
@@ -872,10 +860,14 @@ void Model::print_plan() const {
     size_t vram_mib = vram_expert_bytes >> 20;
     std::printf("nemo: dense %.1f MiB, expert VRAM %.1f MiB, expert RAM %.1f MiB, context %lld\n",
                 (double) dense_mib, (double) vram_mib, (double) host_mib, (long long) context);
-    int mn = 1 << 30, mx = 0;
-    for (const auto& L : layers) if (L.is_moe) { mn = std::min(mn, L.n_vram); mx = std::max(mx, L.n_vram); }
-    std::printf("nemo: experts on card per MoE layer: %d..%d of %d (%d MoE layers)\n", mn, mx,
-                cfg.m.n_experts, n_moe);
+    int always = 1 << 30, most = 0;
+    for (const auto& L : layers) {
+        if (!L.is_moe) continue;
+        always = std::min(always, L.n_vram);
+        most = std::max(most, L.n_vram + (int) L.lent.size());
+    }
+    std::printf("nemo: experts on card per MoE layer: %d with a full context, up to %d with an empty one, of %d (%d MoE layers)\n",
+                always, most, cfg.m.n_experts, n_moe);
 }
 
 bool Model::reset_state(std::string& err) {
@@ -902,21 +894,8 @@ bool Model::save_prefix_state(int64_t pos, std::string& err) {
             CUDA_CHECK(cudaMemcpy(prefix_gdp_state_.data(), gdp_state, gdp_bytes, cudaMemcpyDeviceToHost));
         if (conv_bytes)
             CUDA_CHECK(cudaMemcpy(prefix_gdp_conv_.data(), gdp_conv, conv_bytes, cudaMemcpyDeviceToHost));
-        prefix_layers_.resize(layers.size());
-        for (size_t i = 0; i < layers.size(); ++i) {
-            const Layer& L = layers[i];
-            if (!L.is_moe) continue;
-            SavedLayerCache& s = prefix_layers_[i];
-            s.spare_vram_slot = L.spare_vram_slot;
-            s.host_slot = L.host_slot;
-            s.vram_slot = L.vram_slot;
-            s.blob_table_host = L.blob_table_host;
-            s.use_count = L.use_count;
-            s.last_use = L.last_use;
-        }
         prefix_pos_ = pos;
         prefix_state_valid_ = true;
-        swap_log_.clear();
         return true;
     } catch (const std::exception& e) {
         err = e.what();
@@ -929,37 +908,6 @@ bool Model::restore_prefix_state(int64_t pos, std::string& err) {
         if (!prefix_state_valid_ || prefix_pos_ != pos)
             throw std::runtime_error("prompt prefix state is not available at this position");
         cudaStream_t st = stream;
-        // The side stream may still hold expert-swap copies from the previous request; finish them before
-        // reversing swaps in place.
-        CUDA_CHECK(cudaStreamSynchronize(copy_stream));
-        for (auto it = swap_log_.rbegin(); it != swap_log_.rend(); ++it) {
-            const SwapEvent& ev = *it;
-            if (ev.layer < 0 || ev.layer >= (int) layers.size()) continue;
-            Layer& L = layers[(size_t) ev.layer];
-            uint8_t* hp = L.host_base + (size_t) ev.hslot * L.host_stride;
-            uint8_t* vp = L.vram_base + (size_t) ev.vslot * L.vram_stride;
-            uint8_t* sp = L.vram_base + (size_t) ev.spare * L.vram_stride;
-            // Pre-event: expert e at host hslot, victim at VRAM vslot, spare at spare.
-            // Post-event: expert e at VRAM spare, victim at host hslot, vslot free.
-            CUDA_CHECK(cudaMemcpyAsync(vp, hp, (size_t) L.blob_size, cudaMemcpyHostToDevice, st));
-            CUDA_CHECK(cudaMemcpyAsync(hp, sp, (size_t) L.blob_size, cudaMemcpyDeviceToHost, st));
-        }
-        for (size_t i = 0; i < layers.size(); ++i) {
-            Layer& L = layers[i];
-            if (!L.is_moe) continue;
-            const SavedLayerCache& s = prefix_layers_[i];
-            L.spare_vram_slot = s.spare_vram_slot;
-            L.host_slot = s.host_slot;
-            L.vram_slot = s.vram_slot;
-            L.blob_table_host = s.blob_table_host;
-            L.use_count = s.use_count;
-            L.last_use = s.last_use;
-            std::memcpy(L.blob_table_pinned, L.blob_table_host.data(),
-                        L.blob_table_host.size() * sizeof(uint64_t));
-            CUDA_CHECK(cudaMemcpyAsync(L.blob_table_dev, L.blob_table_pinned,
-                                       L.blob_table_host.size() * sizeof(uint64_t),
-                                       cudaMemcpyHostToDevice, st));
-        }
         const size_t gdp_bytes = prefix_gdp_state_.size();
         const size_t conv_bytes = prefix_gdp_conv_.size();
         if (gdp_bytes)
@@ -968,7 +916,6 @@ bool Model::restore_prefix_state(int64_t pos, std::string& err) {
             CUDA_CHECK(cudaMemcpyAsync(gdp_conv, prefix_gdp_conv_.data(), conv_bytes, cudaMemcpyHostToDevice, st));
         pos = prefix_pos_;
         verify_rows = 0;
-        swap_log_.clear();
         CUDA_CHECK(cudaStreamSynchronize(st));
         return true;
     } catch (const std::exception& e) {
@@ -980,7 +927,6 @@ bool Model::restore_prefix_state(int64_t pos, std::string& err) {
 void Model::clear_prefix_state() {
     prefix_state_valid_ = false;
     prefix_pos_ = -1;
-    swap_log_.clear();
 }
 
 bool Model::forward_rows(const int32_t* tokens, int rows, int64_t pos0, bool want_logits, std::string& err) {
@@ -1026,20 +972,335 @@ bool Model::settle_verify(int kept_rows, int64_t pos0, std::string& err) {
     }
 }
 
+// The layer's mixer (sparse attention or the GDP recurrence) over `rows` <= max_rows rows of `x` at pos0, into `y`.
+void Model::run_mixer(const Layer& L, const float* x, float* y, const int32_t* pos_rows, int rows, int64_t pos0,
+                      bool verify_window, bool tensor_cores) {
+    const auto& m = gg.meta;
+    const int E = m.n_embd;
+    const int conv_cols = 16896;
+    const int gdp_ld = conv_cols + 1536;
+    const int abw = 96;
+    const int topk = m.idx_topk;
+    const m5::GdpShape shape;
+    const size_t kv_row = m5::kv_row_bytes(m5::KvFmt::Bf16);
+    cudaStream_t st = stream;
+    auto quant = [&](const float* in, int n, int ncols) { bk::native_quantize_q8_1(in, xq, n, ncols, st); };
+    auto mm = [&](const Mat& w, float* out) { bk::native_mmvq(w.type, w.dev, xq, out, w.n_in, w.n_out, rows, st); };
+    if (L.is_attn) {
+        quant(x, E, rows);
+        if (tensor_cores) mmq_mul(L.attn_q, x, q, 4096, rows);
+        else mm(L.attn_q, q);
+        bk::layernorm_rows(x, L.idx_q_norm, L.idx_q_bias, rows, E, m.attn_eps, idx_xln, st);
+        bk::native_quantize_q8_1(idx_xln, xq_shexp, E, rows, st);
+        const bk::Bf16Mat bm[4] = {
+            {L.attn_k.dev, xq, k, 256},
+            {L.attn_v.dev, xq, v, 256},
+            {L.idx_k.dev, xq, idx_kw_raw, 128},
+            {L.idx_qb.dev, xq_shexp, idx_q, 512},
+        };
+        if (rows <= kMaxRows) {
+            bk::native_bf16_mmvq_batch(bm, 4, E, rows, st);
+        } else {
+            for (int i = 0; i < 4; ++i)
+                bk::native_bf16_mmvq(bm[i].w, bm[i].x_q8_1, bm[i].y, E, bm[i].n_out, rows, st);
+        }
+        CUDA_CHECK(cudaMemcpy2DAsync(idx_kw, 144 * 4, idx_kw_raw, 128 * 4, 128 * 4, rows,
+                                     cudaMemcpyDeviceToDevice, st));
+        f32_gemv(L.idx_proj.dev, x, idx_kw + 128, E, 4, rows, E, 144, st);
+
+        m5::SdsaCache cache, keys_cache;
+        cache.kv = kv_cache + (size_t) L.attn_idx * kv_row;
+        cache.fmt = m5::KvFmt::Bf16;
+        cache.cs = (int64_t) kv_pos_bytes;
+        keys_cache.idx = idx_cache + (size_t) L.attn_idx * (size_t) context * m5::kIdxRowBytes;
+
+        m5::kv_store(k, v, 256, pos_rows, rows, cache, st);
+        const float head_scale = 1.0f / (std::sqrt(128.f) * std::sqrt(4.f));
+        m5::idx_prepare(idx_q, idx_kw, 144, L.idx_k_norm, L.idx_k_bias, m.attn_eps,
+                        pos_rows, rows, 4, head_scale, keys_cache, idx_qf, idx_qw, st);
+        const int64_t keys = pos0 + rows;
+        if (keys > topk) {
+            m5::idx_scores(idx_qf, idx_qw, pos_rows, rows, 4, topk, keys_cache, keys, idx_scores, keys, st);
+            m5::idx_topk(idx_scores, keys, pos_rows, rows, topk, keys, idx_sel, idx_scratch, st);
+        }
+        if (rows <= kSplitAttnRows)   // too few rows to fill the GPU with one block each
+            m5::sdsa_attend(q, 4096, pos_rows, idx_sel, rows, 16, topk, 1.f / 16.f, cache, keys, attn_scratch, attn_out, st);
+        else
+            m5::sdsa_attend_rows(q, 4096, pos_rows, idx_sel, rows, 16, topk, 1.f / 16.f, cache, attn_out, st);
+        if (tensor_cores) {
+            mmq_mul(L.attn_o, attn_out, y, E, rows);
+        } else {
+            quant(attn_out, 4096, rows);
+            mm(L.attn_o, y);
+        }
+    } else {
+        if (!tensor_cores) quant(x, E, rows);
+        float* gq = gdp_parts;
+        float* gk = gdp_parts + (size_t) rows * 3072;
+        float* gv = gdp_parts + (size_t) rows * (3072 + 9216);
+        float* gg = gdp_parts + (size_t) rows * (3072 + 9216 + 4608);
+        if (tensor_cores) {
+            mmq_mul(L.wq, x, proj, gdp_ld, rows);
+            mmq_mul(L.wk, x, proj + 3072, gdp_ld, rows, L.wq.type);
+            mmq_mul(L.wv, x, proj + 12288, gdp_ld, rows, L.wk.type);
+            mmq_mul(L.wgate, x, proj + 16896, gdp_ld, rows, L.wv.type);
+        } else if (rows == 1) {
+            // One row: the projections are already in proj's row layout; skip
+            // the four interleave copies and write the matvecs in place.
+            const bk::MvqBatchEntry gdp_mm[4] = {
+                {L.wq.type, L.wq.dev, proj, E, 3072},
+                {L.wk.type, L.wk.dev, proj + 3072, E, 9216},
+                {L.wv.type, L.wv.dev, proj + 12288, E, 4608},
+                {L.wgate.type, L.wgate.dev, proj + 16896, E, 1536},
+            };
+            bk::native_mmvq_batch(gdp_mm, 4, xq, 1, st);
+        } else {
+            const bk::MvqBatchEntry gdp_mm[4] = {
+                {L.wq.type, L.wq.dev, gq, E, 3072},
+                {L.wk.type, L.wk.dev, gk, E, 9216},
+                {L.wv.type, L.wv.dev, gv, E, 4608},
+                {L.wgate.type, L.wgate.dev, gg, E, 1536},
+            };
+            bk::native_mmvq_batch(gdp_mm, 4, xq, rows, st);
+            CUDA_CHECK(cudaMemcpy2DAsync(proj, (size_t) gdp_ld * 4, gq, 3072 * 4, 3072 * 4, rows,
+                                         cudaMemcpyDeviceToDevice, st));
+            CUDA_CHECK(cudaMemcpy2DAsync(proj + 3072, (size_t) gdp_ld * 4, gk, 9216 * 4, 9216 * 4, rows,
+                                         cudaMemcpyDeviceToDevice, st));
+            CUDA_CHECK(cudaMemcpy2DAsync(proj + 12288, (size_t) gdp_ld * 4, gv, 4608 * 4, 4608 * 4, rows,
+                                         cudaMemcpyDeviceToDevice, st));
+            CUDA_CHECK(cudaMemcpy2DAsync(proj + 16896, (size_t) gdp_ld * 4, gg, 1536 * 4, 1536 * 4, rows,
+                                         cudaMemcpyDeviceToDevice, st));
+        }
+        f32_gemv_pair(L.ssm_alpha.dev, L.ssm_beta.dev, x, gdp_ab, gdp_ab + 24, E, 24, 72, rows, E, abw,
+                      abw, st);
+
+        float* gstate = gdp_state + (size_t) L.gdp_idx * 24 * 64 * 128;
+        float* gconv = gdp_conv + (size_t) L.gdp_idx * 3 * conv_cols;
+        float* gconv_out = gdp_conv_out;
+        float* gin_copy = gdp_in_copy;
+        float* gab = gdp_ab;
+        float* gstate_out = gstate;
+        if (verify_window) {
+            const size_t layer = (size_t) L.gdp_idx;
+            gconv_out = gdp_rec_conv + layer * 16 * (size_t) conv_cols;
+            gin_copy = gdp_rec_in + layer * 16 * (size_t) conv_cols;
+            gab = gdp_rec_ab + layer * 16 * (size_t) abw;
+            gstate_out = gdp_win_state + layer * 24 * 64 * 128;
+            CUDA_CHECK(cudaMemcpyAsync(gab, gdp_ab, (size_t) rows * abw * 4, cudaMemcpyDeviceToDevice, st));
+        }
+        m5::gdp_conv_prep(proj, gdp_ld, L.ssm_conv, gconv, rows, shape, gconv_out, gin_copy,
+                          gab, abw, L.ssm_a_log, L.ssm_dt_bias, st);
+        m5::gdp_scan(gconv_out, gab, abw, gstate, gstate_out, rows, shape, gdp_go, st);
+        if (!verify_window)
+            m5::gdp_conv_commit(gin_copy, conv_cols, (int64_t) rows * conv_cols, gconv, 1, rows, shape, st);
+        m5::gdp_gate_norm(gdp_go, proj + conv_cols, gdp_ld, L.ssm_norm, m.rms_eps, rows, shape,
+                          gdp_gn, nullptr, st);
+        if (tensor_cores) {
+            mmq_mul(L.wo, gdp_gn, y, E, rows);
+        } else {
+            quant(gdp_gn, 1536, rows);
+            mm(L.wo, y);
+        }
+    }
+}
+
+// Moves expert `e` from RAM to VRAM, in order on the stream `load`, and `victim` the other way (-1: there is a free slot).
+// The victim's RAM slot may be read once `L.left` has passed.
+void Model::swap_expert(Layer& L, int e, int victim, cudaStream_t load) {
+    const int hslot = L.host_slot[(size_t) e];
+    uint8_t* hp = L.host_base + (size_t) hslot * L.host_stride;
+    uint8_t* to = L.spare;
+    if (victim < 0) {
+        to = L.free_vram.back();
+        L.free_vram.pop_back();
+        L.free_host.push_back(hslot);
+    }
+    CUDA_CHECK(cudaStreamWaitEvent(load, L.left, 0));   // the spare slot and `hp` may still be in use
+    CUDA_CHECK(cudaMemcpyAsync(to, hp, (size_t) L.blob_size, cudaMemcpyHostToDevice, load));
+    L.host_slot[(size_t) e] = -1;
+    L.blob_table_host[(size_t) e] = (uint64_t) (uintptr_t) to;
+    if (victim < 0) return;
+    uint8_t* from = (uint8_t*) (uintptr_t) L.blob_table_host[(size_t) victim];
+    CUDA_CHECK(cudaEventRecord(swap_ev, load));
+    CUDA_CHECK(cudaStreamWaitEvent(evict_stream, swap_ev, 0));
+    CUDA_CHECK(cudaMemcpyAsync(hp, from, (size_t) L.blob_size, cudaMemcpyDeviceToHost, evict_stream));
+    CUDA_CHECK(cudaEventRecord(L.left, evict_stream));
+    L.leaving.push_back(victim);
+    L.host_slot[(size_t) victim] = hslot;
+    L.blob_table_host[(size_t) victim] = 0;
+    L.spare = from;
+}
+
+void Model::set_kv_rows(int64_t rows) {
+    rows = std::clamp<int64_t>(rows, 1, context);
+    if (rows == kv_rows || !vram_expert_arena) { kv_rows = rows; return; }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    uint8_t* const old_end = kv_cache + (size_t) kv_rows * kv_pos_bytes;
+    uint8_t* const end = kv_cache + (size_t) rows * kv_pos_bytes;
+    kv_rows = rows;
+    for (Layer& L : layers) {
+        if (!L.is_moe) continue;
+        L.leaving.clear();
+        if (end < old_end) {
+            for (uint8_t* p : L.lent) if (p >= end && p < old_end) L.free_vram.push_back(p);
+            continue;
+        }
+        auto taken = [&](const uint8_t* p) { return p >= kv_cache && p < end; };
+        std::erase_if(L.free_vram, taken);
+        // Every expert in the way goes to RAM, or takes the place of a colder one that goes instead.
+        std::vector<int> in_way, others;
+        for (int e = 0; e < cfg.m.n_experts; ++e)
+            if (const uint8_t* p = (const uint8_t*) (uintptr_t) L.blob_table_host[(size_t) e]) (taken(p) ? in_way : others).push_back(e);
+        auto hotter = [&](int a, int b) { return L.heat[(size_t) a] > L.heat[(size_t) b]; };
+        std::sort(in_way.begin(), in_way.end(), hotter);
+        std::sort(others.begin(), others.end(), hotter);
+        auto to_ram = [&](int e) {   // returns the slot it leaves
+            uint8_t* p = (uint8_t*) (uintptr_t) L.blob_table_host[(size_t) e];
+            const int h = L.free_host.back();
+            L.free_host.pop_back();
+            CUDA_CHECK(cudaMemcpyAsync(L.host_base + (size_t) h * L.host_stride, p, (size_t) L.blob_size, cudaMemcpyDeviceToHost, stream));
+            L.host_slot[(size_t) e] = h;
+            L.blob_table_host[(size_t) e] = 0;
+            return p;
+        };
+        if (taken(L.spare)) { L.spare = to_ram(others.back()); others.pop_back(); }
+        for (int e : in_way) {
+            if (others.empty() || !hotter(e, others.back())) { to_ram(e); continue; }
+            uint8_t* to = to_ram(others.back());
+            others.pop_back();
+            CUDA_CHECK(cudaMemcpyAsync(to, (const void*) (uintptr_t) L.blob_table_host[(size_t) e], (size_t) L.blob_size,
+                                       cudaMemcpyDeviceToDevice, stream));
+            L.blob_table_host[(size_t) e] = (uint64_t) (uintptr_t) to;
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));   // the pinned table is used again
+        upload_blob_table(L);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+void Model::upload_blob_table(Layer& L) {
+    std::memcpy(L.blob_table_pinned, L.blob_table_host.data(),
+                L.blob_table_host.size() * sizeof(uint64_t));
+    copy_words(L.blob_table_dev, L.blob_table_pinned, L.blob_table_host.size() * 2, stream);
+}
+
+// Counts the layer's routed experts and moves the hottest missing ones into VRAM, each in place of the coldest expert
+// this call does not use. Returns how many moved, and which.
+int Model::promote_experts(Layer& L, const int32_t* ids, int rows, cudaStream_t load, int* promoted) {
+    const auto& m = gg.meta;
+    const bool decode = rows <= kMaxRows;
+    if (decode) L.heat_unit *= std::exp2(1.0 / heat_half_life);
+    const double w = decode ? L.heat_unit : L.heat_unit * heat_prompt;
+    uint8_t used[512] = {};
+    int missing[512], n_missing = 0;
+    for (int p = 0; p < rows * m.n_used; ++p) {
+        const int e = ids[p];
+        L.heat[(size_t) e] += w;
+        if (!used[e] && L.host_slot[(size_t) e] >= 0) missing[n_missing++] = e;
+        used[e] = 1;
+    }
+    if (L.heat_unit > 1e100) {
+        for (double& h : L.heat) h /= L.heat_unit;
+        L.heat_unit = 1;
+    }
+    const int cap = std::min(n_missing, cache_max_swaps);
+    std::partial_sort(missing, missing + cap, missing + n_missing,
+                      [&](int a, int b) { return L.heat[(size_t) a] > L.heat[(size_t) b]; });
+    int n = 0;
+    for (; n < cap; ++n) {
+        int victim = -1;
+        if (!L.free_vram.empty()) {
+            swap_expert(L, missing[n], -1, load);
+            promoted[n] = missing[n];
+            continue;
+        }
+        for (int x = 0; x < m.n_experts; ++x)
+            if (!used[x] && L.host_slot[(size_t) x] < 0 && (victim < 0 || L.heat[(size_t) x] < L.heat[(size_t) victim])) victim = x;
+        if (victim < 0 || L.heat[(size_t) victim] >= L.heat[(size_t) missing[n]]) break;
+        swap_expert(L, missing[n], victim, load);
+        promoted[n] = missing[n];
+    }
+    if (n) upload_blob_table(L);
+    return n;
+}
+
+// Starts the copies of some missing experts to the staging ring and plans their launch together with the promoted ones.
+// Marks these experts in `is_late`; returns the number of them.
+int Model::send_experts(Layer& L, const int32_t* ids, int pairs, const int* promoted, int n_promoted, uint8_t* is_late) {
+    const auto& m = gg.meta;
+    int rows_of[512] = {}, missing[512], n_missing = 0;
+    for (int p = 0; p < pairs; ++p)
+        if (!rows_of[ids[p]]++ && L.host_slot[(size_t) ids[p]] >= 0) missing[n_missing++] = ids[p];
+    const int want = (int) std::lround(pcie_share * (float) (n_missing + n_promoted)) - n_promoted;
+    const int n_sent = std::clamp(want, 0, std::min(n_missing, kLateSlots));
+    const int groups = n_promoted + n_sent;
+    if (!groups) return 0;
+    std::partial_sort(missing, missing + n_sent, missing + n_missing,
+                      [&](int a, int b) { return rows_of[a] != rows_of[b] ? rows_of[a] > rows_of[b] : a < b; });
+
+    uint8_t* plan = late.plan_host + (size_t) L.moe_idx * late.plan_bytes;
+    uint64_t* ptr = (uint64_t*) plan;
+    int32_t* start = (int32_t*) (ptr + kLateGroups);
+    int32_t* n_groups = start + kLateGroups + 2;
+    int32_t* dst = n_groups + 1;
+    int32_t* tok = dst + pairs;
+    const int seg = L.moe_idx % kLateSegments;
+    if (n_sent) {
+        CUDA_CHECK(cudaStreamWaitEvent(expert_stream, late.used[seg], 0));
+        CUDA_CHECK(cudaStreamWaitEvent(expert_stream, L.left, 0));
+    }
+    int entries = 0;
+    for (int g = 0; g < groups; ++g) {
+        const int e = g < n_promoted ? promoted[g] : missing[g - n_promoted];
+        uint8_t* blob = (uint8_t*) (uintptr_t) L.blob_table_host[(size_t) e];
+        if (g >= n_promoted) {
+            blob = ps.slots + (size_t) (seg * kLateSlots + g - n_promoted) * stream_slot_bytes;
+            CUDA_CHECK(cudaMemcpyAsync(blob, L.host_base + (size_t) L.host_slot[(size_t) e] * L.host_stride,
+                                       (size_t) L.blob_size, cudaMemcpyHostToDevice, expert_stream));
+        }
+        is_late[e] = 1;
+        ptr[g] = (uint64_t) (uintptr_t) blob;
+        start[g] = entries;
+        for (int p = 0; p < pairs; ++p)
+            if (ids[p] == e) { dst[entries] = p; tok[entries++] = p / m.n_used; }
+    }
+    start[groups] = start[groups + 1] = entries;
+    *n_groups = groups;
+    CUDA_CHECK(cudaEventRecord(late.ready, expert_stream));
+    return groups;
+}
+
+void Model::run_late_experts(Layer& L, int groups, int entries, int pairs) {
+    cudaStream_t st = stream;
+    const uint8_t* host = late.plan_host + (size_t) L.moe_idx * late.plan_bytes;
+    uint8_t* plan = late.plan_dev + (size_t) L.moe_idx * late.plan_bytes;
+    const int32_t* start = (const int32_t*) (plan + kLateGroups * 8);
+    const int32_t* n_groups = start + kLateGroups + 2;
+    copy_words(plan, host, (size_t) (kLateGroups * 2 + kLateGroups + 3 + pairs * 2), st);
+    CUDA_CHECK(cudaStreamWaitEvent(st, late.ready, 0));
+    bk::native_expert_grouped(L.gpu_layout, (const unsigned long long*) plan, start, n_groups, n_groups + 1,
+                              n_groups + 1 + pairs, groups, entries, xq, ex_scratch, expert_out, st, groups);
+    CUDA_CHECK(cudaEventRecord(late.used[L.moe_idx % kLateSegments], st));
+}
+
+bool Model::draft(const std::vector<int32_t>& text, int64_t pos0, int& n, int32_t* ids, std::string& err) {
+    if (const int copied = repeat_draft(text.data(), text.size(), n, ids)) {
+        n = copied;
+        return true;
+    }
+    float conf[DraftModel::kMaxDrafts];
+    return drafter.draft_block(text.back(), pos0, n, ids, conf, stream, err);
+}
+
 bool Model::forward_impl(const int32_t* tokens, int rows, int64_t pos0, bool want_logits, bool verify_window,
                          bool want_argmax, int32_t* argmax_out, std::string& err) {
     try {
         if (rows < 1 || rows > max_rows) throw std::runtime_error("forward_rows: bad row count");
         const auto& m = gg.meta;
         const int E = m.n_embd;
-        const int conv_cols = 16896;
-        const int gdp_ld = conv_cols + 1536;
-        const int abw = 96;
-        const int topk = m.idx_topk;
         const int pairs = rows * m.n_used;
-        const m5::GdpShape shape;
-        const size_t kv_row = m5::kv_row_bytes(m5::KvFmt::Bf16);
         cudaStream_t st = stream;
+        need_kv_rows(pos0 + rows);
         const double t_fwd0 = g_pt.on ? now_ms() : 0.0;
         if (g_pt.on) { ++g_pt.calls; g_pt.rows += rows; }
         const bool capture_taps = drafter.active;
@@ -1056,6 +1317,8 @@ bool Model::forward_impl(const int32_t* tokens, int rows, int64_t pos0, bool wan
         }
         CUDA_CHECK(cudaMemcpyAsync(emb_dev, emb_host, (size_t) rows * E * 4, cudaMemcpyHostToDevice, st));
         m5::replicate_streams(emb_dev, rows, E, streams, st);
+        for (int r = 0; r < rows; ++r) pos_host[r] = (int32_t) (pos0 + r);
+        CUDA_CHECK(cudaMemcpyAsync(pos_dev, pos_host, (size_t) rows * 4, cudaMemcpyHostToDevice, st));
 
         struct Pending {
             const float* upd = nullptr;
@@ -1092,108 +1355,7 @@ bool Model::forward_impl(const int32_t* tokens, int rows, int64_t pos0, bool wan
                 else if (il == 30) capture_tap(3, xa);
             }
 
-            if (L.is_attn) {
-                quant(xa, E, rows);
-                mm(L.attn_q, q);
-                bk::layernorm_rows(xa, L.idx_q_norm, L.idx_q_bias, rows, E, m.attn_eps, idx_xln, st);
-                bk::native_quantize_q8_1(idx_xln, xq_shexp, E, rows, st);
-                const bk::Bf16Mat bm[4] = {
-                    {L.attn_k.dev, xq, k, 256},
-                    {L.attn_v.dev, xq, v, 256},
-                    {L.idx_k.dev, xq, idx_kw_raw, 128},
-                    {L.idx_qb.dev, xq_shexp, idx_q, 512},
-                };
-                if (rows <= kMaxRows) {
-                    bk::native_bf16_mmvq_batch(bm, 4, E, rows, st);
-                } else {
-                    for (int i = 0; i < 4; ++i)
-                        bk::native_bf16_mmvq(bm[i].w, bm[i].x_q8_1, bm[i].y, E, bm[i].n_out, rows, st);
-                }
-                CUDA_CHECK(cudaMemcpy2DAsync(idx_kw, 144 * 4, idx_kw_raw, 128 * 4, 128 * 4, rows,
-                                             cudaMemcpyDeviceToDevice, st));
-                f32_gemv(L.idx_proj.dev, xa, idx_kw + 128, E, 4, rows, E, 144, st);
-
-                for (int r = 0; r < rows; ++r) pos_host[r] = (int32_t) (pos0 + r);
-                CUDA_CHECK(cudaMemcpyAsync(pos_dev, pos_host, (size_t) rows * 4, cudaMemcpyHostToDevice, st));
-
-                m5::SdsaCache cache;
-                cache.kv = kv_cache + (size_t) L.attn_idx * (size_t) context * kv_row;
-                cache.idx = idx_cache + (size_t) L.attn_idx * (size_t) context * m5::kIdxRowBytes;
-                cache.fmt = m5::KvFmt::Bf16;
-                cache.cs = 0;
-
-                m5::kv_store(k, v, 256, pos_dev, rows, cache, st);
-                const float head_scale = 1.0f / (std::sqrt(128.f) * std::sqrt(4.f));
-                m5::idx_prepare(idx_q, idx_kw, 144, L.idx_k_norm, L.idx_k_bias, m.attn_eps,
-                                pos_dev, rows, 4, head_scale, cache, idx_qf, idx_qw, st);
-                const int64_t keys = pos0 + rows;
-                if (keys > topk) {
-                    m5::idx_scores(idx_qf, idx_qw, pos_dev, rows, 4, topk, cache, keys, idx_scores, keys, st);
-                    m5::idx_topk(idx_scores, keys, pos_dev, rows, topk, keys, idx_sel, idx_scratch, st);
-                }
-                m5::sdsa_attend_rows(q, 4096, pos_dev, idx_sel, rows, 16, topk, 1.f / 16.f, cache, attn_out, st);
-                quant(attn_out, 4096, rows);
-                mm(L.attn_o, upd);
-            } else {
-                quant(xa, E, rows);
-                float* gq = gdp_parts;
-                float* gk = gdp_parts + (size_t) rows * 3072;
-                float* gv = gdp_parts + (size_t) rows * (3072 + 9216);
-                float* gg = gdp_parts + (size_t) rows * (3072 + 9216 + 4608);
-                if (rows == 1) {
-                    // One row: the projections are already in proj's row layout; skip
-                    // the four interleave copies and write the matvecs in place.
-                    const bk::MvqBatchEntry gdp_mm[4] = {
-                        {L.wq.type, L.wq.dev, proj, E, 3072},
-                        {L.wk.type, L.wk.dev, proj + 3072, E, 9216},
-                        {L.wv.type, L.wv.dev, proj + 12288, E, 4608},
-                        {L.wgate.type, L.wgate.dev, proj + 16896, E, 1536},
-                    };
-                    bk::native_mmvq_batch(gdp_mm, 4, xq, 1, st);
-                } else {
-                    const bk::MvqBatchEntry gdp_mm[4] = {
-                        {L.wq.type, L.wq.dev, gq, E, 3072},
-                        {L.wk.type, L.wk.dev, gk, E, 9216},
-                        {L.wv.type, L.wv.dev, gv, E, 4608},
-                        {L.wgate.type, L.wgate.dev, gg, E, 1536},
-                    };
-                    bk::native_mmvq_batch(gdp_mm, 4, xq, rows, st);
-                    CUDA_CHECK(cudaMemcpy2DAsync(proj, (size_t) gdp_ld * 4, gq, 3072 * 4, 3072 * 4, rows,
-                                                 cudaMemcpyDeviceToDevice, st));
-                    CUDA_CHECK(cudaMemcpy2DAsync(proj + 3072, (size_t) gdp_ld * 4, gk, 9216 * 4, 9216 * 4, rows,
-                                                 cudaMemcpyDeviceToDevice, st));
-                    CUDA_CHECK(cudaMemcpy2DAsync(proj + 12288, (size_t) gdp_ld * 4, gv, 4608 * 4, 4608 * 4, rows,
-                                                 cudaMemcpyDeviceToDevice, st));
-                    CUDA_CHECK(cudaMemcpy2DAsync(proj + 16896, (size_t) gdp_ld * 4, gg, 1536 * 4, 1536 * 4, rows,
-                                                 cudaMemcpyDeviceToDevice, st));
-                }
-                f32_gemv_pair(L.ssm_alpha.dev, L.ssm_beta.dev, xa, gdp_ab, gdp_ab + 24, E, 24, 72, rows, E, abw,
-                              abw, st);
-
-                float* gstate = gdp_state + (size_t) L.gdp_idx * 24 * 64 * 128;
-                float* gconv = gdp_conv + (size_t) L.gdp_idx * 3 * conv_cols;
-                float* gconv_out = gdp_conv_out;
-                float* gin_copy = gdp_in_copy;
-                float* gab = gdp_ab;
-                float* gstate_out = gstate;
-                if (verify_window) {
-                    const size_t layer = (size_t) L.gdp_idx;
-                    gconv_out = gdp_rec_conv + layer * 16 * (size_t) conv_cols;
-                    gin_copy = gdp_rec_in + layer * 16 * (size_t) conv_cols;
-                    gab = gdp_rec_ab + layer * 16 * (size_t) abw;
-                    gstate_out = gdp_win_state + layer * 24 * 64 * 128;
-                    CUDA_CHECK(cudaMemcpyAsync(gab, gdp_ab, (size_t) rows * abw * 4, cudaMemcpyDeviceToDevice, st));
-                }
-                m5::gdp_conv_prep(proj, gdp_ld, L.ssm_conv, gconv, rows, shape, gconv_out, gin_copy,
-                                  gab, abw, L.ssm_a_log, L.ssm_dt_bias, st);
-                m5::gdp_scan(gconv_out, gab, abw, gstate, gstate_out, rows, shape, gdp_go, st);
-                if (!verify_window)
-                    m5::gdp_conv_commit(gin_copy, conv_cols, (int64_t) rows * conv_cols, gconv, 1, rows, shape, st);
-                m5::gdp_gate_norm(gdp_go, proj + conv_cols, gdp_ld, L.ssm_norm, m.rms_eps, rows, shape,
-                                  gdp_gn, nullptr, st);
-                quant(gdp_gn, 1536, rows);
-                mm(L.wo, upd);
-            }
+            run_mixer(L, xa, upd, pos_dev, rows, pos0, verify_window);
             pend = {upd, nullptr, L.hc_attn_write, L.hc_attn_mix_diag};
 
             if (!L.ffn_norm) continue;
@@ -1223,19 +1385,11 @@ bool Model::forward_impl(const int32_t* tokens, int rows, int64_t pos0, bool wan
             ra.weight_scale = m.expert_scale;
             ra.gate = bk::RouterGate::Sigmoid;
             bk::router(xr, L.router.dev, L.router_bias, rows, ra, router_logits, ids_dev, weights_dev, st);
-            CUDA_CHECK(cudaEventRecord(router_ev, st));
+            copy_words(ids_host, ids_dev, (size_t) pairs, st);
             quant(xr, E, rows);
-            if (latent_copy_pending) {
-                CUDA_CHECK(cudaStreamWaitEvent(st, latent_copy_done, 0));
-                latent_copy_pending = false;
-            }
             mm(L.latent_down, latent);
-            CUDA_CHECK(cudaEventRecord(latent_ev, st));
-            CUDA_CHECK(cudaStreamWaitEvent(copy_stream, latent_ev, 0));
-            CUDA_CHECK(cudaMemcpyAsync(latent_host, latent, (size_t) rows * m.latent * 4,
-                                       cudaMemcpyDeviceToHost, copy_stream));
-            CUDA_CHECK(cudaEventRecord(latent_copy_done, copy_stream));
-            latent_copy_pending = true;
+            copy_words(latent_host, latent, (size_t) rows * m.latent, st);
+            CUDA_CHECK(cudaEventRecord(router_done, st));
             // Queue GPU-expert input quantization and the initial plan, and start the
             // shared expert, before the CPU waits for the router ids on the side stream:
             // the cache decision then overlaps this GPU work instead of stalling it.
@@ -1245,9 +1399,6 @@ bool Model::forward_impl(const int32_t* tokens, int rows, int64_t pos0, bool wan
                 bk::moe_plan(ids_dev, rows, m.n_used, m.n_experts,
                              (const unsigned long long*) L.blob_table_dev,
                              (unsigned long long*) ex_ptr, ex_start, ex_n, ex_dst, ex_tok, st);
-            CUDA_CHECK(cudaStreamWaitEvent(copy_stream, router_ev, 0));
-            CUDA_CHECK(cudaMemcpyAsync(ids_host, ids_dev, (size_t) pairs * 4, cudaMemcpyDeviceToHost, copy_stream));
-            CUDA_CHECK(cudaEventRecord(router_ids_done, copy_stream));
             bool shared_early = L.gpu_grouped_ok;
             if (shared_early) {
                 bk::native_mmvq(L.shexp_up.type, L.shexp_up.dev, xq_shexp, ff_h, E, 4096, rows, st);
@@ -1255,77 +1406,25 @@ bool Model::forward_impl(const int32_t* tokens, int rows, int64_t pos0, bool wan
                 bk::native_quantize_q8_1(ff_h, xq_shexp, 4096, rows, st);
                 bk::native_mmvq(L.shexp_down.type, L.shexp_down.dev, xq_shexp, shared_out, 4096, E, rows, st);
             }
-            event_sync_spin(router_ids_done);
+            event_sync_spin(router_done);
             const double t_router1 = g_pt.on ? now_ms() : 0.0;
             if (g_pt.on) g_pt.router += t_router1 - t_router0;
 
             int n_swaps = 0;
             const double t_cache0 = g_pt.on ? now_ms() : 0.0;
             const double t_swap0 = g_pt.on ? now_ms() : 0.0;
-            if (expert_cache) {
-                uint8_t protect[512] = {};
-                uint8_t cand_seen[512] = {};
-                int cand[kMaxPromptPairs], nc = 0;
-                for (int p = 0; p < pairs; ++p) {
-                    const int e = ids_host[p];
-                    ++L.use_count[(size_t) e];
-                    L.last_use[(size_t) e] = (uint32_t) (pos0 + p / m.n_used);
-                    protect[e] = 1;
-                    if (L.host_slot[(size_t) e] >= 0 && !cand_seen[e]) {
-                        cand_seen[e] = 1;
-                        cand[nc++] = e;
-                    }
-                }
-                const int swap_cap = rows > 1 ? cache_max_swaps_batch : cache_max_swaps;
-                if (nc > 0 && swap_cap > 0 && host_experts) {
-                    // Promote repeated host experts into VRAM, evicting the least-used
-                    // non-selected resident expert. Weights are exchanged in place.
-                    for (int ci = 0; ci < nc && n_swaps < swap_cap; ++ci) {
-                        const int e = cand[ci];
-                        if (L.host_slot[(size_t) e] < 0) continue;
-                        if (L.use_count[(size_t) e] < (uint32_t) cache_threshold) continue;
-                        int victim = -1;
-                        uint32_t vc = UINT32_MAX, vt = UINT32_MAX;
-                        for (int x = 0; x < m.n_experts; ++x) {
-                            if (L.host_slot[(size_t) x] >= 0 || protect[x]) continue;
-                            const uint32_t c = L.use_count[(size_t) x];
-                            const uint32_t t = L.last_use[(size_t) x];
-                            if (c < vc || (c == vc && t < vt)) { vc = c; vt = t; victim = x; }
-                        }
-                        if (victim < 0 || vc >= L.use_count[(size_t) e]) continue;
-                        const int hslot = L.host_slot[(size_t) e];
-                        const int vslot = L.vram_slot[(size_t) victim];
-                        const int sv = L.spare_vram_slot;
-                        uint8_t* hp = L.host_base + (size_t) hslot * L.host_stride;
-                        uint8_t* vp = L.vram_base + (size_t) vslot * L.vram_stride;
-                        uint8_t* svp = L.vram_base + (size_t) sv * L.vram_stride;
-                        if (n_swaps > 0) CUDA_CHECK(cudaStreamWaitEvent(st, swap_d2h_ev, 0));
-                        CUDA_CHECK(cudaMemcpyAsync(svp, hp, (size_t) L.blob_size,
-                                                   cudaMemcpyHostToDevice, st));
-                        CUDA_CHECK(cudaEventRecord(swap_ev, st));
-                        CUDA_CHECK(cudaStreamWaitEvent(copy_stream, swap_ev, 0));
-                        CUDA_CHECK(cudaMemcpyAsync(hp, vp, (size_t) L.blob_size,
-                                                   cudaMemcpyDeviceToHost, copy_stream));
-                        CUDA_CHECK(cudaEventRecord(swap_d2h_ev, copy_stream));
-                        L.host_slot[(size_t) e] = -1;
-                        L.vram_slot[(size_t) e] = sv;
-                        L.host_slot[(size_t) victim] = hslot;
-                        L.vram_slot[(size_t) victim] = -1;
-                        L.blob_table_host[(size_t) e] = (uint64_t) (uintptr_t) svp;
-                        L.blob_table_host[(size_t) victim] = 0;
-                        L.spare_vram_slot = vslot;
-                        swap_log_.push_back({L.index, e, victim, hslot, vslot, sv});
-                        ++n_swaps;
-                    }
-                    if (n_swaps > 0) {
-                        std::memcpy(L.blob_table_pinned, L.blob_table_host.data(),
-                                    L.blob_table_host.size() * sizeof(uint64_t));
-                        CUDA_CHECK(cudaMemcpyAsync(L.blob_table_dev, L.blob_table_pinned,
-                                                   L.blob_table_host.size() * sizeof(uint64_t),
-                                                   cudaMemcpyHostToDevice, st));
-                    }
-                }
+            const bool split = L.gpu_grouped_ok && late.plan_dev;
+            int promoted[512];
+            uint8_t is_late[512] = {};
+            if (!L.leaving.empty()) {   // the last call's evictions: is one of them needed again before it is in RAM?
+                bool needed = false;
+                for (int p = 0; p < pairs && !needed; ++p)
+                    needed = std::find(L.leaving.begin(), L.leaving.end(), ids_host[p]) != L.leaving.end();
+                if (needed) event_sync_spin(L.left);
+                L.leaving.clear();
             }
+            if (expert_cache) n_swaps = promote_experts(L, ids_host, rows, split ? expert_stream : st, promoted);
+            const int n_late = split ? send_experts(L, ids_host, pairs, promoted, n_swaps, is_late) : 0;
 
             if (g_pt.on) {
                 const double t_c1 = now_ms();
@@ -1333,12 +1432,14 @@ bool Model::forward_impl(const int32_t* tokens, int rows, int64_t pos0, bool wan
                 g_pt.cache_lookup += t_c1 - t_cache0;
                 g_pt.swaps_n += n_swaps;
             }
-            int n_gpu_sel = 0, n_cpu_sel = 0;
+            int n_gpu_sel = 0, n_late_sel = 0, n_cpu_sel = 0;
             uint8_t gpu_seen[512] = {};
             int n_gpu_groups = 0;
             for (int p = 0; p < pairs; ++p) {
                 const int e = ids_host[p];
-                if (L.host_slot[(size_t) e] < 0) {
+                if (is_late[e]) {
+                    ++n_late_sel;
+                } else if (L.host_slot[(size_t) e] < 0) {
                     ++n_gpu_sel;
                     if (!gpu_seen[e]) { gpu_seen[e] = 1; ++n_gpu_groups; }
                 } else {
@@ -1358,7 +1459,7 @@ bool Model::forward_impl(const int32_t* tokens, int rows, int64_t pos0, bool wan
             if (max_pairs > 128) std::fill_n(host_map_host, (size_t) pairs, -1);
             if (n_cpu_sel > 0) {
                 const double t_cl0 = g_pt.on ? now_ms() : 0.0;
-                const double t_cl1 = t_cl0;   // latent_host is ready: router_ids_done was copied after it
+                const double t_cl1 = t_cl0;   // latent_host is ready: router_done comes after it
                 if (g_pt.on) g_pt.copy_latent += t_cl1 - t_cl0;
                 for (int r = 0; r < rows; ++r)
                     bk::cpu::native_quant_act(L.cpu_fmt, latent_host + (size_t) r * m.latent,
@@ -1369,7 +1470,7 @@ bool Model::forward_impl(const int32_t* tokens, int rows, int64_t pos0, bool wan
                 std::fill(last_job, last_job + 512, -1);
                 for (int p = 0; p < pairs; ++p) {
                     const int e = ids_host[p];
-                    if (L.host_slot[(size_t) e] < 0) continue;
+                    if (is_late[e] || L.host_slot[(size_t) e] < 0) continue;
                     if (p < 64) host_mask0 |= 1ull << p;
                     else host_mask1 |= 1ull << (p - 64);
                     if (max_pairs > 128) host_map_host[p] = host_pairs;
@@ -1401,6 +1502,7 @@ bool Model::forward_impl(const int32_t* tokens, int rows, int64_t pos0, bool wan
                 g_pt.cpu_prep += now_ms() - t_cpuprep0;
                 g_pt.cpu_jobs += n_cpu_sel;
                 g_pt.gpu_jobs += n_gpu_sel;
+                g_pt.late_jobs += n_late_sel;
             }
 
             // Host pool workers run while the GPU takes the shared expert, swap copies and
@@ -1409,7 +1511,7 @@ bool Model::forward_impl(const int32_t* tokens, int rows, int64_t pos0, bool wan
             if (n_gpu_sel > 0) {
                 if (L.gpu_grouped_ok) {
                     const int cap_groups = cap_groups_pre;
-                    if (n_swaps > 0)
+                    if (n_swaps > 0 && !split)
                         bk::moe_plan(ids_dev, rows, m.n_used, m.n_experts,
                                      (const unsigned long long*) L.blob_table_dev,
                                      (unsigned long long*) ex_ptr, ex_start, ex_n, ex_dst, ex_tok, st);
@@ -1421,7 +1523,7 @@ bool Model::forward_impl(const int32_t* tokens, int rows, int64_t pos0, bool wan
                         int e = ids_host[p];
                         if (L.host_slot[(size_t) e] >= 0) continue;
                         const int r = p / m.n_used;
-                        const uint8_t* blob = L.vram_base + (size_t) L.vram_slot[(size_t) e] * L.vram_stride;
+                        const uint8_t* blob = (const uint8_t*) (uintptr_t) L.blob_table_host[(size_t) e];
                         bk::native_quantize_q8_1(latent + (size_t) r * m.latent, xq, m.latent, 1, st);
                         bk::native_mmvq(L.up_type, blob, xq, ff_h, m.latent, 4096, 1, st);
                         relu2(ff_h, 4096);
@@ -1431,6 +1533,8 @@ bool Model::forward_impl(const int32_t* tokens, int rows, int64_t pos0, bool wan
                     }
                 }
             }
+
+            if (n_late > 0) run_late_experts(L, n_late, n_late_sel, pairs);
 
             // Shared expert on the GPU while the host pool handles the host experts.
             if (!shared_early) {
@@ -1448,11 +1552,10 @@ bool Model::forward_impl(const int32_t* tokens, int rows, int64_t pos0, bool wan
             const double t_pool1 = g_pt.on ? now_ms() : 0.0;
             if (g_pt.on) g_pt.cpu_pool += t_pool1 - t_pool0;
             if (host_pairs > 0) {
-                CUDA_CHECK(cudaMemcpyAsync(host_expert_out, expert_out_host,
-                                           (size_t) host_pairs * m.latent * 4, cudaMemcpyHostToDevice, st));
+                copy_words(host_expert_out, expert_out_host, (size_t) host_pairs * m.latent, st);
             }
             if (max_pairs > 128) {
-                CUDA_CHECK(cudaMemcpyAsync(host_map_dev, host_map_host, (size_t) pairs * 4, cudaMemcpyHostToDevice, st));
+                copy_words(host_map_dev, host_map_host, (size_t) pairs, st);
                 m5::latent_combine_map(expert_out, host_expert_out, host_map_dev, weights_dev, rows, m.n_used,
                                        m.latent, L.routed_norm, m.rms_eps, latent_norm, st);
             } else {

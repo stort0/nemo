@@ -37,10 +37,11 @@ struct Options {
     int64_t ctx = 8192;
     int pp_tokens = 512;
     int tg_tokens = 128;
-    int spec = 3;
+    int spec = 7;
     int runs = 5;
     int warmup = 1;
-    int prompt_chunk = 64;
+    int prompt_chunk = 128;
+    int prompt_stream = 4096;
     size_t ram_gb = 0;
     size_t vram_gb = 0;
     bool profile = false;
@@ -52,11 +53,12 @@ void usage(const char* a0) {
         "  --ctx N            context length (default 8192)\n"
         "  --pp N             prompt tokens for prefill benchmark (default 512)\n"
         "  --tg N             tokens generated for decode benchmark (default 128)\n"
-        "  --spec N           speculative draft tokens 1..7, 0 disables (default 3; needs --draft)\n"
+        "  --spec N           speculative draft tokens 1..7, 0 disables (default 7; needs --draft)\n"
         "  --draft DIR        DFlash2 drafter directory (enables speculative decoding with --spec > 0)\n"
         "  --runs N           measured repetitions (default 5)\n"
         "  --warmup N         warmup repetitions (default 1)\n"
-        "  --prompt-chunk N   prompt chunk size (default 64, max 320)\n"
+        "  --prompt-chunk N   prompt chunk size (default 128, max 320)\n"
+        "  --prompt-stream N  long prompt chunk with experts streamed to the GPU (default 4096, 0 off)\n"
         "  --ram-gb N         host expert RAM budget in GiB\n"
         "  --vram-gb N        VRAM budget in GiB\n"
         "  --inputs LIST      comma-separated: prose,code,structured (default all)\n"
@@ -206,17 +208,12 @@ bool generate(Model& model, basalt::program::Tokenizer& tok, const std::vector<i
     if ((int64_t) prompt.size() + max_new > model.context) { err = "prompt does not fit in context"; return false; }
 
     auto t0 = std::chrono::steady_clock::now();
+    model.set_kv_rows((int64_t) prompt.size() + max_new);
     if (!model.reset_state(err)) return false;
     int32_t first = 0;
-    for (size_t off = 0; off < prompt.size(); off += (size_t) model.max_rows) {
-        const int rows = (int) std::min<size_t>((size_t) model.max_rows, prompt.size() - off);
-        const bool last = (off + (size_t) rows == prompt.size());
-        if (last) {
-            if (!model.forward_rows_argmax(prompt.data() + off, rows, (int64_t) off, first, err)) return false;
-        } else {
-            if (!model.forward_rows(prompt.data() + off, rows, (int64_t) off, false, err)) return false;
-        }
-    }
+    const int64_t head = ((int64_t) prompt.size() - 1) / model.max_rows * model.max_rows;
+    if (!model.forward_prompt(prompt.data(), head, 0, err)) return false;
+    if (!model.forward_rows_argmax(prompt.data() + head, (int) ((int64_t) prompt.size() - head), head, first, err)) return false;
     out_tokens.push_back(first);
     stats.generated = 1;
     auto t1 = std::chrono::steady_clock::now();
@@ -240,15 +237,16 @@ bool generate(Model& model, basalt::program::Tokenizer& tok, const std::vector<i
         }
     } else {
         int32_t anchor = first;
+        std::vector<int32_t> text = prompt;
+        text.push_back(first);
         bool stopped = stop_eos && anchor == eos_id;
         while (!stopped && (int64_t) stats.generated < (int64_t) max_new) {
             const int64_t P = pos;
             const int rem = max_new - (int) stats.generated;
-            const int k = (int) std::min<int64_t>(draft_k, std::max<int64_t>(0, rem - 1));
+            int k = (int) std::min<int64_t>(draft_k, std::max<int64_t>(0, rem - 1));
             int32_t drafts[8] = {};
-            float conf[8] = {};
             if (k > 0) {
-                if (!model.drafter.draft_block(anchor, P, k, drafts, conf, model.stream, err)) return false;
+                if (!model.draft(text, P, k, drafts, err)) return false;
             }
             int32_t batch[8] = {};
             batch[0] = anchor;
@@ -278,6 +276,7 @@ bool generate(Model& model, basalt::program::Tokenizer& tok, const std::vector<i
             int kept = 1 + emitted;
             if (kept > 1 + k) kept = 1 + k;
             if (!model.settle_verify(kept, P, err)) return false;
+            text.insert(text.end(), out_tokens.end() - (emitted + (stop_now && next_anchor < 0 ? 0 : 1)), out_tokens.end());
             pos = P + kept;
             if (stop_now) { stopped = true; break; }
             anchor = next_anchor;
@@ -321,6 +320,7 @@ int main(int argc, char** argv) {
         else if (a == "--draft") o.draft_dir = need("--draft");
         else if (a == "--runs") o.runs = std::stoi(need("--runs"));
         else if (a == "--warmup") o.warmup = std::stoi(need("--warmup"));
+        else if (a == "--prompt-stream") o.prompt_stream = std::stoi(need("--prompt-stream"));
         else if (a == "--prompt-chunk") o.prompt_chunk = std::stoi(need("--prompt-chunk"));
         else if (a == "--ram-gb") o.ram_gb = (size_t) (std::stod(need("--ram-gb")) * (1ull << 30));
         else if (a == "--vram-gb") o.vram_gb = (size_t) (std::stod(need("--vram-gb")) * (1ull << 30));
@@ -378,6 +378,7 @@ int main(int argc, char** argv) {
     Config cfg;
     cfg.context = o.ctx;
     cfg.prompt_chunk = o.prompt_chunk;
+    cfg.prompt_stream = o.prompt_stream;
     if (o.ram_gb) cfg.ram_budget = o.ram_gb;
     if (o.vram_gb) cfg.vram_budget = o.vram_gb;
     if (!o.draft_dir.empty() && o.spec > 0) cfg.draft_dir = o.draft_dir;

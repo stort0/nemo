@@ -235,7 +235,7 @@ int main(int argc, char** argv) {
     std::string system_prompt;
     std::string reasoning_effort = "high";
     std::string draft_dir;
-    int draft_k = 3;
+    int draft_k = 7;
     std::string host = "127.0.0.1";
     int port = 8080;
     std::string model_id = "nemochonk-nano-95b-a7b";
@@ -250,6 +250,7 @@ int main(int argc, char** argv) {
         else if (a == "--tokens") tokens_arg = next();
         else if (a == "-n" || a == "--predict" || a == "--max-tokens") { max_new = std::stoi(next()); max_new_set = true; }
         else if (a == "--ctx") cfg.context = std::stoll(next());
+        else if (a == "--prompt-stream") cfg.prompt_stream = std::stoi(next());
         else if (a == "--prompt-chunk") cfg.prompt_chunk = std::stoi(next());
         else if (a == "--ram-gb") cfg.ram_budget = (size_t) (std::stod(next()) * (1ull << 30));
         else if (a == "--vram-gb") cfg.vram_budget = (size_t) (std::stod(next()) * (1ull << 30));
@@ -280,7 +281,8 @@ int main(int argc, char** argv) {
                 "  --tokens A,B,C         raw completion from token ids\n"
                 "  -n, --max-tokens N     max generated tokens (raw default 16, chat 512, server uncapped)\n"
                 "  --ctx N                context length (default 8192)\n"
-                "  --prompt-chunk N       prompt chunk rows (default 64, max 320)\n"
+                "  --prompt-chunk N       prompt chunk rows (default 128, max 320)\n"
+                "  --prompt-stream N      rows per long prompt chunk, RAM experts streamed to the GPU (default 4096, 0 off)\n"
                 "  --chat                 chat mode (interactive, or one-shot with -p)\n"
                 "  --system TEXT          default system prompt for chat\n"
                 "  --reasoning-effort E   low | high (default) | max (also accepts medium/xhigh)\n"
@@ -502,7 +504,9 @@ int main(int argc, char** argv) {
                 }
             }
         } else if (max_new > 0) {
+            std::vector<int32_t> text(prompt.begin(), prompt.end());
             auto emit = [&](int32_t token) -> bool {
+                text.push_back(token);
                 if (!tokens_arg.empty()) std::printf("%u\n", token);
                 else {
                     const std::string& bytes = tok.token_bytes(token);
@@ -519,11 +523,10 @@ int main(int argc, char** argv) {
             while (!stopped && n_gen < max_new) {
                 const int64_t P = pos;
                 const int64_t rem = max_new - n_gen;
-                const int k = (int) std::min<int64_t>(draft_k, std::max<int64_t>(0, rem - 1));
+                int k = (int) std::min<int64_t>(draft_k, std::max<int64_t>(0, rem - 1));
                 int32_t drafts[8] = {};
-                float conf[8] = {};
                 if (k > 0) {
-                    if (!model.drafter.draft_block(anchor, P, k, drafts, conf, model.stream, err)) {
+                    if (!model.draft(text, P, k, drafts, err)) {
                         std::fprintf(stderr, "draft failed at pos %lld: %s\n", (long long) P, err.c_str());
                         return 1;
                     }

@@ -69,17 +69,20 @@ struct Layer {
     int up_type = -1, down_type = -1;
     uint64_t up_size = 0, down_size = 0, blob_size = 0;
     uint64_t vram_stride = 0, host_stride = 0;
-    int n_vram = 0;
-    int spare_vram_slot = -1;
-    uint8_t* vram_base = nullptr;
+    int n_vram = 0;                  // experts that always fit in VRAM; more use the free end of the KV memory
+    uint8_t* spare = nullptr;        // VRAM slot the next expert goes to
+    std::vector<uint8_t*> lent;      // this layer's slots in the KV memory
+    std::vector<uint8_t*> free_vram; // those that are empty
+    std::vector<int32_t> free_host;
     uint8_t* host_base = nullptr;
     std::vector<int32_t> host_slot;  // logical expert id -> host buffer slot, or -1 if in VRAM
-    std::vector<int32_t> vram_slot;  // logical expert id -> VRAM blob slot, or -1 if in host RAM
-    std::vector<uint64_t> blob_table_host;
+    std::vector<uint64_t> blob_table_host;   // address in VRAM, or 0
     uint64_t* blob_table_pinned = nullptr;
-    std::vector<uint32_t> use_count;
-    std::vector<uint32_t> last_use;
+    std::vector<double> heat;        // recent uses per expert, fading with every decode step
+    double heat_unit = 1;            // what one use adds now (grows instead of fading every entry)
     uint64_t* blob_table_dev = nullptr;
+    std::vector<int32_t> leaving;    // experts whose copy to RAM may be unfinished
+    cudaEvent_t left = nullptr;      // the last such copy
     basalt::kernels::NativeExpertLayout gpu_layout;
     bool gpu_grouped_ok = false;
     basalt::kernels::cpu::NativeFmt cpu_fmt;
@@ -91,7 +94,8 @@ struct Config {
     int64_t context = 8192;
     size_t ram_budget = 0;
     size_t vram_budget = 0;  // 0: use free device memory
-    int prompt_chunk = 64;   // rows processed per prompt forward chunk (default 64)
+    int prompt_chunk = 128;  // rows processed per prompt forward chunk
+    int prompt_stream = 4096;  // rows per long prompt chunk, host experts streamed to the GPU (0: off)
     std::string draft_dir;   // optional DFlash2 drafter directory
 };
 
@@ -100,13 +104,19 @@ public:
     static constexpr int kMaxRows = 8;              // decode / verify window rows
     static constexpr int kMaxPromptRows = 320;      // maximum prefill chunk rows
     static constexpr int kMaxPromptPairs = kMaxPromptRows * 10;
+    static constexpr int kMinStreamRows = 128;      // shorter prompt parts use max_rows chunks
+    static constexpr int kStreamSegments = 4;       // staging ring for streamed experts
+    static constexpr int kStreamSegmentSlots = 12;
     Config cfg;
+    int stream_rows = 0;            // rows of a long prompt chunk (0: not available)
+    int stream_max_swaps = 16;      // experts exchanged per layer after a long chunk
     int max_rows = kMaxRows;
     int max_pairs = kMaxRows * 10;
     bool expert_cache = true;
-    int cache_threshold = 2;
-    int cache_max_swaps = 6;
-    int cache_max_swaps_batch = 4;
+    double heat_half_life = 35;     // decode steps
+    double heat_prompt = 0.02;      // weight of a use in a prompt chunk
+    int cache_max_swaps = 2;        // experts promoted per layer and call
+    float pcie_share = 0.4f;       // part of the missing experts a decode step runs on the GPU instead of the CPU
     const GgufMeta& meta() const { return cfg.m; }
 
     std::vector<Layer> layers;
@@ -132,12 +142,13 @@ public:
     size_t host_expert_bytes = 0;
     bool host_experts_registered = false;
     cudaEvent_t swap_ev = nullptr;
-    cudaEvent_t swap_d2h_ev = nullptr;
 
     // device state / caches
     float* gdp_state = nullptr;   // [n_gdp][heads][64][128]
     float* gdp_conv = nullptr;    // [n_gdp][3][conv_cols]
-    uint8_t* kv_cache = nullptr;  // [n_attn][ctx][kv_row_bytes(Bf16)]
+    uint8_t* kv_cache = nullptr;  // [ctx][n_attn][kv_row_bytes(Bf16)]; experts use the end of it
+    int64_t kv_rows = 0;          // positions the KV memory has room for now
+    size_t kv_pos_bytes = 0;
     uint8_t* idx_cache = nullptr; // [n_attn][ctx][132]
     int64_t context = 0;
     int64_t pos = 0;
@@ -150,6 +161,8 @@ public:
     float *q = nullptr, *k = nullptr, *v = nullptr, *attn_out = nullptr;
     float *idx_kw = nullptr, *idx_kw_raw = nullptr, *idx_q = nullptr, *idx_xln = nullptr, *idx_qf = nullptr, *idx_qw = nullptr;
     float *idx_scores = nullptr;
+    static constexpr int kSplitAttnRows = 16;
+    void* attn_scratch = nullptr;
     int32_t* idx_sel = nullptr;
     void* idx_scratch = nullptr;
     float *router_logits = nullptr, *latent = nullptr, *latent_norm = nullptr;
@@ -198,11 +211,9 @@ public:
 
     cudaStream_t stream = nullptr;
     cudaStream_t copy_stream = nullptr;  // side stream for small blocking D2H reads
-    cudaEvent_t latent_ev = nullptr;
-    cudaEvent_t latent_copy_done = nullptr;
-    cudaEvent_t router_ev = nullptr;
-    cudaEvent_t router_ids_done = nullptr;
-    bool latent_copy_pending = false;
+    cudaStream_t expert_stream = nullptr;  // experts on their way to VRAM
+    cudaStream_t evict_stream = nullptr;   // experts on their way back to RAM
+    cudaEvent_t router_done = nullptr;
 
     // optional DFlash2 drafter
     DraftModel drafter;
@@ -215,11 +226,15 @@ public:
     bool load(const std::string& path, const Config& cfg, std::string& err);
     void destroy();
     bool reset_state(std::string& err);
-    // Prompt-prefix state cache: GDP recurrent/convolution state plus the expert-cache placement it was
-    // computed under. KV/index caches are position-addressed and reused in place.
+    // Makes room for `rows` positions in the KV memory: experts leave it, or may use it again when `rows` got smaller.
+    void set_kv_rows(int64_t rows);
+    // Prompt-prefix state cache: GDP recurrent/convolution state. KV/index caches are position-addressed and reused in
+    // place; experts stay where they are.
     bool save_prefix_state(int64_t pos, std::string& err);
     bool restore_prefix_state(int64_t pos, std::string& err);
     void clear_prefix_state();
+    // Prompt rows without logits: long chunks where possible, max_rows chunks for the rest.
+    bool forward_prompt(const int32_t* tokens, int64_t count, int64_t pos0, std::string& err);
     bool forward_rows(const int32_t* tokens, int rows, int64_t pos0, bool want_logits, std::string& err);
     bool forward_token(int32_t token, int64_t position, std::string& err) {
         return forward_rows(&token, 1, position, true, err);
@@ -230,6 +245,8 @@ public:
     bool forward_token_argmax(int32_t token, int64_t position, int32_t& next, std::string& err) {
         return forward_rows_argmax(&token, 1, position, next, err);
     }
+    // Up to `n` drafts for the tokens after `text`, whose last token goes to position `pos0`; sets `n` to their number.
+    bool draft(const std::vector<int32_t>& text, int64_t pos0, int& n, int32_t* ids, std::string& err);
     // Batched speculative verification: computes argmax for every row and
     // records GDP state inputs for rollback. pos is advanced by settle_verify.
     bool forward_verify(const int32_t* tokens, int rows, int64_t pos0, std::string& err);
@@ -239,25 +256,7 @@ public:
     void print_plan() const;
 
 private:
-    struct SwapEvent {
-        int layer = 0;
-        int expert = 0;
-        int victim = 0;
-        int hslot = 0;
-        int vslot = 0;
-        int spare = 0;
-    };
-    struct SavedLayerCache {
-        int spare_vram_slot = -1;
-        std::vector<int32_t> host_slot;
-        std::vector<int32_t> vram_slot;
-        std::vector<uint64_t> blob_table_host;
-        std::vector<uint32_t> use_count;
-        std::vector<uint32_t> last_use;
-    };
-    std::vector<SwapEvent> swap_log_;
     std::vector<uint8_t> prefix_gdp_state_, prefix_gdp_conv_;
-    std::vector<SavedLayerCache> prefix_layers_;
     int64_t prefix_pos_ = -1;
     bool prefix_state_valid_ = false;
     bool load_dense();
@@ -265,7 +264,49 @@ private:
     bool setup_scratch(std::string& err);
     bool forward_impl(const int32_t* tokens, int rows, int64_t pos0, bool want_logits, bool verify_window,
                       bool want_argmax, int32_t* argmax_out, std::string& err);
+    void run_mixer(const Layer& L, const float* x, float* y, const int32_t* pos_rows, int rows, int64_t pos0,
+                   bool verify_window, bool tensor_cores = false);
+    int promote_experts(Layer& L, const int32_t* ids, int rows, cudaStream_t load, int* promoted);
+    void swap_expert(Layer& L, int e, int victim, cudaStream_t load);
+    static constexpr int64_t kKvStep = 1024;   // positions the KV memory grows by
+    void need_kv_rows(int64_t rows) { if (rows > kv_rows) set_kv_rows(rows + kKvStep); }
+
+    // Missing experts of a short call that run on the GPU: the promoted ones and some more through the staging ring,
+    // while the CPU takes the rest (RAM feeds PCIe and the CPU together faster than either alone).
+    static constexpr int kLateSegments = 3, kLateSlots = 16, kLateGroups = kLateSlots + 8;
+    struct LateExperts {
+        uint8_t *plan_host = nullptr, *plan_dev = nullptr;   // one plan per MoE layer
+        size_t plan_bytes = 0;
+        cudaEvent_t ready = nullptr, used[kLateSegments] = {};
+    } late;
+    int send_experts(Layer& L, const int32_t* ids, int pairs, const int* promoted, int n_promoted, uint8_t* is_late);
+    void run_late_experts(Layer& L, int groups, int entries, int pairs);
+    void upload_blob_table(Layer& L);
     void* alloc_dev(size_t bytes);
+
+    // Long prompt chunks (prompt.cpp)
+    struct PromptStream {
+        float *streams = nullptr, *shared = nullptr, *latent = nullptr, *expert_out = nullptr, *weights = nullptr;
+        void* mmq = nullptr;         // basalt::prefill::mmq::Context
+        uint8_t* xq = nullptr;       // dense products' activations
+        int batch_pairs = 0;         // most (row, expert) pairs in one expert launch
+        int32_t* iota = nullptr;
+        int32_t *ids = nullptr, *pos = nullptr, *no_host = nullptr;
+        uint8_t* slots = nullptr;
+        uint8_t *plan_dev = nullptr, *plan_host = nullptr;
+        size_t plan_bytes = 0, max_groups = 0, max_batches = 0;
+        int32_t *ids_host = nullptr, *pos_host = nullptr;
+        float* rows_host = nullptr;
+        cudaEvent_t filled[kStreamSegments] = {}, used[kStreamSegments] = {}, ids_ready = nullptr;
+        int next_segment = 0;
+    } ps;
+    size_t stream_slot_bytes = 0;
+    void setup_stream();
+    void destroy_stream();
+    void mmq_mul(const Mat& w, const float* x, float* y, int ld, int rows, int prev_type = -1);
+    void stream_experts(Layer& L, int rows);
+    int rebalance_experts(Layer& L, int rows, int swap_cap);
+    bool forward_stream(const int32_t* tokens, int rows, int64_t pos0, std::string& err);
 };
 
 }  // namespace nemo

@@ -2,7 +2,7 @@
 
 Targeted at `sm_120` **16GB** cards (**RTX 5080 16 GB**/**RTX 5070 Ti 16GB**/**RTX 5060 Ti 16GB**) with an **AVX2** CPU.
 
-Requires at least 16GB of free RAM.
+Requires at **~20GB of free RAM** for full context, ~16GB for small ones.
 
 Uses the [ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) model
 and the [AtomicChat/NemoChonk-Nano-95B-A7B-GGUF](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF/tree/main/dflash2) dflash2 head.
@@ -41,10 +41,9 @@ cmake --build build -j
 
 ```bash
 ./build/nemo-bench model.gguf --draft "/path/to/draft" --ctx 16384 --pp 8192 --tg 1024 --spec 7 \
-  --prompt-chunk 64 --runs 5 --warmup 1 --label my-change --csv perf.csv
+  --runs 5 --warmup 1 --label my-change --csv perf.csv
 # optional:
 #   --inputs prose,code,structured
-#   --prompt-chunk 1..320 (default 64)
 #   --profile (cudaProfilerStart/Stop for nsys/ncu)
 ```
 
@@ -53,23 +52,35 @@ cmake --build build -j
 > [!NOTE]
 > BASE AVAILABLE VRAM: `16217MiB`
 
-| configuration | weights | KV | draft rings | scratch |  free VRAM |
-|---    |---:|---:|---:|---:|---:|
-| ctx 8192, spec 0 | 15221.4 MiB | 72.2 MiB | 0 | 42.8 MiB | 165 MiB |
-| ctx 8192, spec 7 | 14929.0 MiB | 72.2 MiB | 98.5 MiB | 165.5 MiB | 161 MiB |
-| ctx 131072, spec 0 | 14135.1 MiB | 1156.0 MiB | 0 | 48.2 MiB | 163 MiB |
-| ctx 131072, spec 7 | 13809.0 MiB | 1156.0 MiB | 130.5 MiB | 170.9 MiB | 157 MiB |
-| ctx 262144, spec 0 | 12975.1 MiB | 2312.0 MiB | 0 | 52.2 MiB | 161 MiB |
-| ctx 262144, spec 7 | 12648.9 MiB | 2312.0 MiB | 130.5 MiB | 174.9 MiB | 155 MiB |
+| configuration | weights | KV | draft rings | scratch |  free VRAM | experts per layer |
+|---    |---:|---:|---:|---:|---:|---:|
+| ctx 8192, spec 0 | 14609.9 MiB | 72.2 MiB | 0 | 632.9 MiB | 157 MiB | 217 - 220 |
+| ctx 8192, spec 7 | 14312.4 MiB | 72.2 MiB | 98.5 MiB | 746.1 MiB | 155 MiB | 202 - 204 |
+| ctx 131072, spec 0 | 13465.9 MiB | 1156.0 MiB | 0 | 694.5 MiB | 155 MiB | 197 - 217 |
+| ctx 131072, spec 7 | 13135.4 MiB | 1156.0 MiB | 130.5 MiB | 807.6 MiB | 155 MiB | 181 - 200 |
+| ctx 262144, spec 0 | 12245.9 MiB | 2312.0 MiB | 0 | 758.5 MiB | 153 MiB | 175 - 214 |
+| ctx 262144, spec 7 | 11915.4 MiB | 2312.0 MiB | 130.5 MiB | 871.6 MiB | 153 MiB | 159 - 197 |
 
-“Free VRAM” is measured **after** the startup warmup (all runtime caches/modules loaded).
+“Free VRAM” is measured **after** the first request (all runtime caches/modules loaded).
+“Experts per layer” is how many of the 512 experts of a MoE layer are in VRAM, with a full and with an empty context: the
+free part of the KV memory holds experts too.
 
-Deterministic `nemo-bench` results *(ctx 16384, pp 8192, tg 1024, spec 7, prompt chunk 64,
+`nemo-bench` results *(ctx 262144, pp 8192, tg 1024, default options: spec 7, prompt chunk 128, prompt stream 4096;
 temp 0, median of 5 runs)*:
 
 | input | pp tok/s | tg tok/s |
 |---|---:|---:|
-| prose   | 764.25 | 244.23 |
-| code  | 471.40 | 194.51 |
-| structured  | 501.11 | 373.09 |
-| **geomean all** | **565.18** | **260.73** |
+| prose   | 3788.20 | 456.85 |
+| code  | 3565.25 | 271.87 |
+| structured  | 3615.09 | 746.85 |
+| **geomean all** | **3654.94** | **452.68** |
+
+> [!NOTE]
+> `nemo-bench` long answers may repeat and favor drafting, so do treat these values
+> as peak performance.
+
+Realistic speed in a conversation (262144 ctx, 8 turns):
+
+| pp tok/s | tg tok/s |
+|---:|---:|
+| **~2450** | **~190** |

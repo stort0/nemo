@@ -15,6 +15,10 @@ void f32_gemv(const float* w, const float* x, float* y, int n_in, int n_out, int
 void f32_gemv_pair(const float* wa, const float* wb, const float* x, float* ya, float* yb, int n_in, int na, int nb,
                    int ncols, int ldx, int ldy_a, int ldy_b, cudaStream_t stream);
 
+// Copies `n` 32-bit words between VRAM and pinned host memory from a kernel: a small copy that must not queue behind the
+// expert blobs on the copy engines.
+void copy_words(void* dst, const void* src, size_t n, cudaStream_t stream);
+
 // Wide residual step with the already-processed GGUF hyper-connection weights:
 //   streams[r][s][i] = mix[s] * streams[r][s][i] + write[s] * (update[r][i] + update2[r][i])
 // then up to two reads through RMS norm:
@@ -50,10 +54,10 @@ constexpr int kRowArgmaxParts = 64;
 void row_argmax(const float* logits, int rows, int vocab, int32_t* out, float* scratch_vals,
                 int32_t* scratch_idx, cudaStream_t stream);
 
-// Fast Q8_0 weight x Q8_1 activation GEMM for the DFlash2 block (ncols <= 16).
-// Uses one full m16n8k32 int8 MMA per 32-element block (not bit-exact with the
-// scalar kernel; used only by the drafter, whose tokens are verified).
-void draft_q8_gemm(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, cudaStream_t stream);
+// Fast 4-bit weight x Q8_1 activation GEMM for the DFlash2 block (ncols <= 16).
+// Uses one full m16n8k32 int8 MMA per 32-element block (used only by the drafter, whose tokens are
+// verified).
+void draft_q4_gemm(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, cudaStream_t stream);
 
 // DFlash2 Q/K RMSNorm (head_dim 128) + optional NeoX RoPE + KV ring store.
 // q: [rows][n_head][128] fp32; k,v: [rows][n_kv][128] fp32; q_out fp32 [rows][n_head][128];

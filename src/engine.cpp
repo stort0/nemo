@@ -118,6 +118,7 @@ bool Engine::generate(const std::vector<int32_t>& prompt, int max_new, int spec_
     prompt_cache_prefix_ = 0;
 
     auto t0 = std::chrono::steady_clock::now();
+    model.set_kv_rows((int64_t) prompt.size() + 1024);
     if (cache_start > 0) {
         if (!model.restore_prefix_state(cache_start, err)) return false;
         if (model.has_draft()) model.drafter.reset_ring_state(cache_start);
@@ -127,35 +128,27 @@ bool Engine::generate(const std::vector<int32_t>& prompt, int max_new, int spec_
         if (model.has_draft()) model.drafter.reset_ring_state(0);
     }
 
+    // The state after the prompt's last full chunk is kept for the next request; the rest (at least one row) gives the
+    // first token.
+    const int64_t n_prompt = (int64_t) prompt.size();
     const int64_t chunk = (int64_t) model.max_rows;
-    const int64_t full_boundary = ((int64_t) prompt.size() / chunk) * chunk;
-    bool prefix_captured = cache_start > 0 && cache_start == full_boundary;
+    const int64_t full_boundary = std::max(cache_start, (n_prompt - 1) / chunk * chunk);
+    if (!model.forward_prompt(prompt.data() + cache_start, full_boundary - cache_start, cache_start, err)) return false;
+    if (full_boundary > cache_start && !model.save_prefix_state(full_boundary, err)) return false;
     int32_t first = 0;
-    for (size_t off = (size_t) cache_start; off < prompt.size(); off += (size_t) model.max_rows) {
-        const int rows = (int) std::min<size_t>((size_t) model.max_rows, prompt.size() - off);
-        const bool last = (off + (size_t) rows == prompt.size());
-        if (last) {
-            if (greedy) {
-                if (!model.forward_rows_argmax(prompt.data() + off, rows, (int64_t) off, first, err))
-                    return false;
-            } else {
-                if (!model.forward_rows(prompt.data() + off, rows, (int64_t) off, true, err))
-                    return false;
-                first = (int32_t) sample_token(model.logits_ptr(), n_vocab, opt.temperature,
-                                               (int) opt.top_k, opt.top_p, rng);
-            }
-        } else if (!model.forward_rows(prompt.data() + off, rows, (int64_t) off, false, err)) {
-            return false;
-        }
-        if (!prefix_captured && full_boundary > 0 && (int64_t) (off + (size_t) rows) == full_boundary) {
-            if (!model.save_prefix_state(full_boundary, err)) return false;
-            prefix_captured = true;
-        }
+    const int tail = (int) (n_prompt - full_boundary);
+    if (greedy) {
+        if (!model.forward_rows_argmax(prompt.data() + full_boundary, tail, full_boundary, first, err)) return false;
+    } else {
+        if (!model.forward_rows(prompt.data() + full_boundary, tail, full_boundary, true, err)) return false;
+        first = (int32_t) sample_token(model.logits_ptr(), n_vocab, opt.temperature, (int) opt.top_k, opt.top_p, rng);
     }
     stats.cached_tokens = cache_start;
 
+    std::vector<int32_t> text = prompt;
     auto emit = [&](int32_t tok) -> bool {
         out_tokens.push_back(tok);
+        text.push_back(tok);
         ++stats.generated;
         if (on_token) on_token(tok);
         return is_stop(tok);
@@ -189,11 +182,10 @@ bool Engine::generate(const std::vector<int32_t>& prompt, int max_new, int spec_
         while (!stopped && (int64_t) out_tokens.size() < limit && pos < model.context) {
             const int64_t P = pos;
             const int64_t rem = limit - (int64_t) out_tokens.size();
-            const int k = (int) std::min<int64_t>(draft_k, std::max<int64_t>(0, rem - 1));
+            int k = (int) std::min<int64_t>(draft_k, std::max<int64_t>(0, rem - 1));
             int32_t drafts[8] = {};
-            float conf[8] = {};
             if (k > 0) {
-                if (!model.drafter.draft_block(anchor, P, k, drafts, conf, model.stream, err))
+                if (!model.draft(text, P, k, drafts, err))
                     return false;
             }
             int32_t batch[8] = {};
@@ -238,7 +230,7 @@ bool Engine::generate(const std::vector<int32_t>& prompt, int max_new, int spec_
         err = std::string("CUDA copy sync: ") + cudaGetErrorString(ce);
         return false;
     }
-    if (prefix_captured && full_boundary > 0) {
+    if (full_boundary > 0) {
         prompt_cache_tokens_ = prompt;
         prompt_cache_prefix_ = full_boundary;
         prompt_cache_valid_ = true;

@@ -415,16 +415,16 @@ __device__ __forceinline__ void q8_mma_s8(int (&d)[4], int a0, int a1, int a2, i
 }
 
 template <int NT>
-__global__ void __launch_bounds__(256) draft_q8_gemm_kernel(const uint8_t* __restrict__ w,
+__global__ void __launch_bounds__(256) draft_q4_gemm_kernel(const uint8_t* __restrict__ w,
                                                            const uint8_t* __restrict__ xq,
                                                            float* __restrict__ y, int n_in, int n_out, int ncols) {
-    // Weights are plane-repacked Q8_0: int8 codes [n_out][n_in] followed by fp16
-    // scales [n_out][n_in/32]. Each 32-value block is sector-aligned.
+    // Weights: 4-bit codes [n_out][n_in / 64][8 words], then fp16 scales [n_out][n_in / 32]. A warp takes 64 values of
+    // 16 rows at a time; word 2 t + h has thread t's values of half h, see quantize_plane.
     constexpr int kXB = 36;   // Q8_1 block: half2 ds + 32 int8
     const int row0 = (int) blockIdx.x * 16;
-    const int nb = n_in >> 5;
-    const int8_t* codes = reinterpret_cast<const int8_t*>(w);
-    const uint16_t* scales = reinterpret_cast<const uint16_t*>(codes + (size_t) n_out * n_in);
+    const int nb = n_in >> 5, words = n_in >> 3;
+    const uint32_t* codes = reinterpret_cast<const uint32_t*>(w);
+    const uint32_t* scales = codes + (size_t) n_out * words;
     const int warp = (int) threadIdx.x >> 5;
     const int lane = (int) threadIdx.x & 31;
     const int g = lane >> 2, t = lane & 3;
@@ -433,42 +433,44 @@ __global__ void __launch_bounds__(256) draft_q8_gemm_kernel(const uint8_t* __res
     for (int nt = 0; nt < NT; ++nt)
 #pragma unroll
         for (int f = 0; f < 4; ++f) acc[nt][f] = 0.f;
-    const int row_a = min(row0 + g, n_out - 1);
-    const int row_b = min(row0 + g + 8, n_out - 1);
-    const int8_t* ca = codes + (size_t) row_a * n_in;
-    const int8_t* cb = codes + (size_t) row_b * n_in;
-    const uint16_t* sa = scales + (size_t) row_a * nb;
-    const uint16_t* sb = scales + (size_t) row_b * nb;
-    for (int kbx = warp; kbx < nb; kbx += 8) {
-        const int8_t* ba = ca + (size_t) kbx * 32;
-        const int8_t* bb = cb + (size_t) kbx * 32;
-        const int a0 = *reinterpret_cast<const int*>(ba + 4 * t);
-        const int a2 = *reinterpret_cast<const int*>(ba + 16 + 4 * t);
-        const int a1 = *reinterpret_cast<const int*>(bb + 4 * t);
-        const int a3 = *reinterpret_cast<const int*>(bb + 16 + 4 * t);
-        const uint16_t da_h = sa[kbx], db_h = sb[kbx];
-        const float da = __half2float(*reinterpret_cast<const __half*>(&da_h));
-        const float db = __half2float(*reinterpret_cast<const __half*>(&db_h));
+    const uint2* ca = reinterpret_cast<const uint2*>(codes + (size_t) (row0 + g) * words) + t;
+    const uint2* cb = reinterpret_cast<const uint2*>(codes + (size_t) (row0 + g + 8) * words) + t;
+    const uint32_t* sa = scales + (size_t) (row0 + g) * (nb / 2);
+    const uint32_t* sb = scales + (size_t) (row0 + g + 8) * (nb / 2);
+    for (int p = warp; p < nb / 2; p += 8) {
+        const uint2 wa = ca[4 * p], wb = cb[4 * p];
+        const uint32_t da2 = sa[p], db2 = sb[p];
 #pragma unroll
-        for (int nt = 0; nt < NT; ++nt) {
-            const int cbcol = 8 * nt;
-            if (cbcol >= ncols) continue;
-            const int cg = cbcol + g;
-            const uint8_t* xb = cg < ncols ? xq + ((size_t) cg * nb + kbx) * kXB : nullptr;
-            const uint32_t b0 = xb ? (uint32_t) *reinterpret_cast<const int*>(xb + 4 + 4 * t) : 0u;
-            const uint32_t b1 = xb ? (uint32_t) *reinterpret_cast<const int*>(xb + 4 + 16 + 4 * t) : 0u;
-            const int c0 = min(cbcol + 2 * t, ncols - 1);
-            const int c1 = min(cbcol + 2 * t + 1, ncols - 1);
-            const uint8_t* xs0 = xq + ((size_t) c0 * nb + kbx) * kXB;
-            const uint8_t* xs1 = xq + ((size_t) c1 * nb + kbx) * kXB;
-            const float dx0 = __low2float(*reinterpret_cast<const __half2*>(xs0));
-            const float dx1 = __low2float(*reinterpret_cast<const __half2*>(xs1));
-            int si[4];
-            q8_mma_s8(si, a0, a1, a2, a3, b0, b1);
-            acc[nt][0] += da * dx0 * float(si[0]);
-            acc[nt][1] += da * dx1 * float(si[1]);
-            acc[nt][2] += db * dx0 * float(si[2]);
-            acc[nt][3] += db * dx1 * float(si[3]);
+        for (int h = 0; h < 2; ++h) {
+            const int kbx = 2 * p + h;
+            const uint32_t va = h ? wa.y : wa.x, vb = h ? wb.y : wb.x;
+            // A code in the high half of a byte is 16 times its value.
+            const int a0 = (int) ((va << 4) & 0xf0f0f0f0u), a2 = (int) (va & 0xf0f0f0f0u);
+            const int a1 = (int) ((vb << 4) & 0xf0f0f0f0u), a3 = (int) (vb & 0xf0f0f0f0u);
+            const uint16_t da_h = (uint16_t) (da2 >> (16 * h)), db_h = (uint16_t) (db2 >> (16 * h));
+            const float da = __half2float(*reinterpret_cast<const __half*>(&da_h)) * 0.0625f;
+            const float db = __half2float(*reinterpret_cast<const __half*>(&db_h)) * 0.0625f;
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                const int cbcol = 8 * nt;
+                if (cbcol >= ncols) continue;
+                const int cg = cbcol + g;
+                const uint8_t* xb = cg < ncols ? xq + ((size_t) cg * nb + kbx) * kXB : nullptr;
+                const uint32_t b0 = xb ? (uint32_t) *reinterpret_cast<const int*>(xb + 4 + 4 * t) : 0u;
+                const uint32_t b1 = xb ? (uint32_t) *reinterpret_cast<const int*>(xb + 4 + 16 + 4 * t) : 0u;
+                const int c0 = min(cbcol + 2 * t, ncols - 1);
+                const int c1 = min(cbcol + 2 * t + 1, ncols - 1);
+                const uint8_t* xs0 = xq + ((size_t) c0 * nb + kbx) * kXB;
+                const uint8_t* xs1 = xq + ((size_t) c1 * nb + kbx) * kXB;
+                const float dx0 = __low2float(*reinterpret_cast<const __half2*>(xs0));
+                const float dx1 = __low2float(*reinterpret_cast<const __half2*>(xs1));
+                int si[4];
+                q8_mma_s8(si, a0, a1, a2, a3, b0, b1);
+                acc[nt][0] += da * dx0 * float(si[0]);
+                acc[nt][1] += da * dx1 * float(si[1]);
+                acc[nt][2] += db * dx0 * float(si[2]);
+                acc[nt][3] += db * dx1 * float(si[3]);
+            }
         }
     }
     __shared__ float sm[8][NT][32][4];
@@ -593,6 +595,21 @@ void draft_swiglu(const float* gate, const float* up, float* out, int64_t n, cud
     cuda_check("draft_swiglu");
 }
 
+static __global__ void copy_words_kernel(uint32_t* __restrict__ dst, const uint32_t* __restrict__ src, size_t n) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (4 * i + 3 < n) {
+        ((uint4*) dst)[i] = ((const uint4*) src)[i];
+    } else {
+        for (size_t j = 4 * i; j < n; ++j) dst[j] = src[j];
+    }
+}
+
+void copy_words(void* dst, const void* src, size_t n, cudaStream_t stream) {
+    const int blocks = (int) ((n + 1023) / 1024);
+    copy_words_kernel<<<blocks, 256, 0, stream>>>((uint32_t*) dst, (const uint32_t*) src, n);
+    cuda_check("copy_words");
+}
+
 void row_argmax(const float* logits, int rows, int vocab, int32_t* out, float* scratch_vals,
                 int32_t* scratch_idx, cudaStream_t stream) {
     const int parts = kRowArgmaxParts;
@@ -602,18 +619,18 @@ void row_argmax(const float* logits, int rows, int vocab, int32_t* out, float* s
     cuda_check("row_argmax");
 }
 
-void draft_q8_gemm(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, cudaStream_t stream) {
-    if ((n_in & 31) != 0 || (n_out & 15) != 0 || ncols < 1 || ncols > 16)
-        throw std::runtime_error("draft_q8_gemm: bad shape");
+void draft_q4_gemm(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, cudaStream_t stream) {
+    if ((n_in & 63) != 0 || (n_out & 15) != 0 || ncols < 1 || ncols > 16)
+        throw std::runtime_error("draft_q4_gemm: bad shape");
     const int gx = (n_out + 15) / 16;
     if (ncols <= 8) {
-        draft_q8_gemm_kernel<1><<<gx, 256, 0, stream>>>((const uint8_t*) w, (const uint8_t*) xq, y, n_in, n_out,
+        draft_q4_gemm_kernel<1><<<gx, 256, 0, stream>>>((const uint8_t*) w, (const uint8_t*) xq, y, n_in, n_out,
                                                        ncols);
     } else {
-        draft_q8_gemm_kernel<2><<<gx, 256, 0, stream>>>((const uint8_t*) w, (const uint8_t*) xq, y, n_in, n_out,
+        draft_q4_gemm_kernel<2><<<gx, 256, 0, stream>>>((const uint8_t*) w, (const uint8_t*) xq, y, n_in, n_out,
                                                        ncols);
     }
-    cuda_check("draft_q8_gemm");
+    cuda_check("draft_q4_gemm");
 }
 
 void draft_attn_prep(const float* q, const float* k, const float* v, const float* qw, const float* kw,

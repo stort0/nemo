@@ -82,7 +82,7 @@ target_include_directories(nemo_asio INTERFACE "${ASIO_SOURCE_DIR}/asio/include"
 target_compile_definitions(nemo_asio INTERFACE ASIO_STANDALONE)
 
 find_package(Threads REQUIRED)
-add_library(nemo_core STATIC src/gguf.cpp src/draft.cpp src/model.cpp src/engine.cpp src/nemo_ops.cu)
+add_library(nemo_core STATIC src/gguf.cpp src/draft.cpp src/model.cpp src/prompt.cpp src/engine.cpp src/nemo_ops.cu)
 target_include_directories(nemo_core PUBLIC
   ${BASALT_SOURCE_DIR}/include
   ${BASALT_SOURCE_DIR}/src
@@ -94,6 +94,7 @@ target_link_libraries(nemo_core PUBLIC
   mistral5_kernels
   kernels
   kernels_cpu
+  mmq
   ggml_quants
   tokenizer
   platform

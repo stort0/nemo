@@ -104,15 +104,17 @@ StEntry st_find(const std::string& hdr, const std::string& name) {
     return out;
 }
 
-// Quantize row-major BF16 [n_out][n_in] to plane Q8_0: int8 codes [n_out][n_in]
-// followed by fp16 scales [n_out][n_in/32], so every 32-value block is aligned.
+// Bytes of a 4-bit matrix: codes [n_out][n_in / 64][8 words], then fp16 scales [n_out][n_in / 32].
+size_t plane_bytes(int n_in, int n_out) { return (size_t) n_out * (size_t) (n_in / 32) * 18; }
+
+// Quantizes row-major BF16 [n_out][n_in], one scale per 32 values. Of 64 values, word 2 t + h has the values 4 t .. 4 t + 3
+// of half h in the low halves of its bytes and the values 16 + 4 t .. in the high halves (the tensor core's fragments).
 void quantize_plane_range(const uint16_t* src, int n_in, int n_out, int r0, int r1, uint8_t* dst) {
     const int nb = n_in / 32;
-    int8_t* codes = reinterpret_cast<int8_t*>(dst);
-    uint16_t* scales = reinterpret_cast<uint16_t*>(dst + (size_t) n_out * n_in);
+    uint16_t* scales = reinterpret_cast<uint16_t*>(dst + (size_t) n_out * n_in / 2);
     for (int r = r0; r < r1; ++r) {
         const uint16_t* srow = src + (size_t) r * n_in;
-        int8_t* crow = codes + (size_t) r * n_in;
+        uint8_t* crow = dst + (size_t) r * n_in / 2;
         uint16_t* scrow = scales + (size_t) r * nb;
         for (int b = 0; b < nb; ++b) {
             float x[32], amax = 0.0f;
@@ -120,11 +122,28 @@ void quantize_plane_range(const uint16_t* src, int n_in, int n_out, int r0, int 
                 x[i] = bf16_to_f32(srow[(size_t) b * 32 + i]);
                 amax = std::max(amax, std::fabs(x[i]));
             }
-            const float d = amax / 127.0f;
-            const float id = d != 0.0f ? 1.0f / d : 0.0f;
+            // The scale (either sign: codes reach -8 but only +7) with the least squared error.
+            float best = -1.0f, d = 0.0f;
+            int8_t o[32] = {};
+            for (int c = 0; amax > 0.0f && c < 2 * 14; ++c) {
+                const float id = (c & 1 ? -1.0f : 1.0f) * (6.0f + 0.25f * (float) (c >> 1)) / amax;
+                float xq = 0.0f, qq = 0.0f;
+                int8_t q[32];
+                for (int i = 0; i < 32; ++i) {
+                    q[i] = (int8_t) std::clamp((int) std::lrintf(x[i] * id), -8, 7);
+                    xq += x[i] * (float) q[i];
+                    qq += (float) (q[i] * q[i]);
+                }
+                if (qq > 0.0f && xq * xq / qq > best) {   // error of the best scale = |x|^2 - xq^2 / qq
+                    best = xq * xq / qq;
+                    d = xq / qq;
+                    std::copy(q, q + 32, o);
+                }
+            }
             scrow[b] = basalt::kernels::f16_from_f32(d);
-            int8_t* o = crow + (size_t) b * 32;
-            for (int i = 0; i < 32; ++i) o[i] = (int8_t) std::round(x[i] * id);
+            uint8_t* to = crow + (size_t) (b / 2) * 32 + (size_t) (b % 2) * 4;
+            for (int t = 0; t < 4; ++t)
+                for (int j = 0; j < 4; ++j) to[8 * t + j] = (uint8_t) ((o[4 * t + j] & 15) | (o[16 + 4 * t + j] & 15) << 4);
         }
     }
 }
@@ -210,11 +229,11 @@ bool DraftModel::load(const std::string& dir, const uint16_t* target_embed, cons
             if (data0 + e.off + e.len > fsize) throw std::runtime_error("truncated draft tensor " + name);
             return (const uint16_t*) (map + data0 + e.off);
         };
-        auto load_q8 = [&](const std::string& name, int nin, int nout) -> Mat {
+        auto load_q4 = [&](const std::string& name, int nin, int nout) -> Mat {
             const uint16_t* src = entry(name, (uint64_t) nin * (uint64_t) nout);
-            if (nin % 32 != 0 || nout % 16 != 0)
+            if (nin % 64 != 0 || nout % 16 != 0)
                 throw std::runtime_error("draft matrix shape not aligned: " + name);
-            const size_t qbytes = (size_t) nout * (size_t) (nin / 32) * 34;
+            const size_t qbytes = plane_bytes(nin, nout);
             std::vector<uint8_t> q(qbytes);
             quantize_plane(src, nin, nout, q.data());
             Mat m;
@@ -234,8 +253,9 @@ bool DraftModel::load(const std::string& dir, const uint16_t* target_embed, cons
             weight_bytes += (size_t) elems * 4;
             return d;
         };
-        auto load_bf16 = [&](const std::string& name, uint64_t elems) -> const uint16_t* {
+        auto load_bf16 = [&](const std::string& name, uint64_t elems, uint64_t kept) -> const uint16_t* {
             const uint16_t* src = entry(name, elems);
+            elems = kept;
             uint16_t* d = (uint16_t*) alloc_dev((size_t) elems * 2);
             cuda_chk(cudaMemcpy(d, src, (size_t) elems * 2, cudaMemcpyHostToDevice), "draft bf16 H2D");
             weight_bytes += (size_t) elems * 2;
@@ -250,27 +270,27 @@ bool DraftModel::load(const std::string& dir, const uint16_t* target_embed, cons
         head_type = target_head_type;
 
         const uint64_t H = kHidden;
-        fc = load_q8("fc.weight", kTaps * kHidden, kHidden);
-        hidden_proj = load_q8("candidate_selector.hidden_projection.weight", kHidden, kRank);
+        fc = load_q4("fc.weight", kTaps * kHidden, kHidden);
+        hidden_proj = load_q4("candidate_selector.hidden_projection.weight", kHidden, kRank);
         hidden_norm = load_f32("hidden_norm.weight", H);
         norm_w = load_f32("norm.weight", H);
-        pred_cb = load_bf16("candidate_selector.predecessor_codebook", (uint64_t) kVocab * kRank);
-        succ_cb = load_bf16("candidate_selector.successor_codebook", (uint64_t) kVocab * kRank);
+        pred_cb = load_bf16("candidate_selector.predecessor_codebook", (uint64_t) kVocab * kRank, (uint64_t) kVocab * kRank);
+        succ_cb = load_bf16("candidate_selector.successor_codebook", (uint64_t) kVocab * kRank, (uint64_t) kDraftVocab * kRank);
 
         const int qdim = kHeads * kHeadDim;
         const int kvdim = kKvHeads * kHeadDim;
         for (int l = 0; l < kLayers; ++l) {
             const std::string p = "layers." + std::to_string(l) + ".";
             Layer& L = layers[l];
-            L.q = load_q8(p + "self_attn.q_proj.weight", kHidden, qdim);
-            L.k = load_q8(p + "self_attn.k_proj.weight", kHidden, kvdim);
-            L.v = load_q8(p + "self_attn.v_proj.weight", kHidden, kvdim);
-            L.o = load_q8(p + "self_attn.o_proj.weight", qdim, kHidden);
-            L.gate = load_q8(p + "mlp.gate_proj.weight", kHidden, kFfn);
-            L.up = load_q8(p + "mlp.up_proj.weight", kHidden, kFfn);
-            L.down = load_q8(p + "mlp.down_proj.weight", kFfn, kHidden);
-            L.conv_a = load_q8(p + "attention_conv.kernel_projection.weight", kHidden, kDyn);
-            L.conv_f = load_q8(p + "mlp_conv.kernel_projection.weight", kHidden, kDyn);
+            L.q = load_q4(p + "self_attn.q_proj.weight", kHidden, qdim);
+            L.k = load_q4(p + "self_attn.k_proj.weight", kHidden, kvdim);
+            L.v = load_q4(p + "self_attn.v_proj.weight", kHidden, kvdim);
+            L.o = load_q4(p + "self_attn.o_proj.weight", qdim, kHidden);
+            L.gate = load_q4(p + "mlp.gate_proj.weight", kHidden, kFfn);
+            L.up = load_q4(p + "mlp.up_proj.weight", kHidden, kFfn);
+            L.down = load_q4(p + "mlp.down_proj.weight", kFfn, kHidden);
+            L.conv_a = load_q4(p + "attention_conv.kernel_projection.weight", kHidden, kDyn);
+            L.conv_f = load_q4(p + "mlp_conv.kernel_projection.weight", kHidden, kDyn);
             L.in_norm = load_f32(p + "input_layernorm.weight", H);
             L.post_norm = load_f32(p + "post_attention_layernorm.weight", H);
             L.q_norm = load_f32(p + "self_attn.q_norm.weight", (uint64_t) kHeadDim);
@@ -325,10 +345,10 @@ bool DraftModel::load(const std::string& dir, const uint16_t* target_embed, cons
         gate = (float*) alloc_dev((size_t) kBlock * kFfn * 4);
         up = (float*) alloc_dev((size_t) kBlock * kFfn * 4);
         dnorm = (float*) alloc_dev((size_t) kMaxDrafts * kHidden * 4);
-        dlogits = (float*) alloc_dev((size_t) kMaxDrafts * kVocab * 4);
+        dlogits = (float*) alloc_dev((size_t) kMaxDrafts * kDraftVocab * 4);
         dsel = (float*) alloc_dev((size_t) kMaxDrafts * kRank * 4);
         dlp = (float*) alloc_dev((size_t) kMaxDrafts * bk::kLogprobStride * 4);
-        dlp_scratch = (float*) alloc_dev(bk::row_logprobs_scratch_floats(kMaxDrafts, kVocab) * 4);
+        dlp_scratch = (float*) alloc_dev(bk::row_logprobs_scratch_floats(kMaxDrafts, kDraftVocab) * 4);
         dattn_scratch_floats = bk::gqa_decode_scratch_floats(max_cap, kBlock, kHeads, kHeadDim);
         dattn_scratch = (float*) alloc_dev(dattn_scratch_floats * 4);
         tok_dev = (int32_t*) alloc_dev((size_t) kBlock * 4);
@@ -344,7 +364,7 @@ bool DraftModel::load(const std::string& dir, const uint16_t* target_embed, cons
 
         scratch_bytes = (size_t) tap_elems * 4 + (size_t) max_rows_ * kHidden * 8 + (size_t) max_rows_ * kvdim * 8 +
                         (size_t) kBlock * (8 * kHidden + kDyn + qdim * 3 + kvdim * 2 + 3 * kFfn) * 4 +
-                        (size_t) kMaxDrafts * (kVocab + kHidden + 2 * kRank) * 4;
+                        (size_t) kMaxDrafts * (kDraftVocab + kHidden + 2 * kRank) * 4;
         active = true;
         std::fprintf(stderr, "nemo: dflash2 loaded (weights+rings %.1f MiB, scratch %.1f MiB)\n",
                      (double) (weight_bytes / (1 << 20)), (double) (scratch_bytes / (1 << 20)));
@@ -366,7 +386,7 @@ bool DraftModel::commit_taps(const float* taps_dev, int rows, int64_t pos0, cuda
             const size_t xstride = bk::native_q8_1_bytes(n_in, 1);
             for (int c0 = 0; c0 < rows; c0 += 16) {
                 const int n = std::min(16, rows - c0);
-                draft_q8_gemm(m.dev, xq_ptr + (size_t) c0 * xstride, y + (size_t) c0 * n_out, n_in, n_out, n,
+                draft_q4_gemm(m.dev, xq_ptr + (size_t) c0 * xstride, y + (size_t) c0 * n_out, n_in, n_out, n,
                               stream);
             }
         };
@@ -394,8 +414,24 @@ bool DraftModel::commit_taps(const float* taps_dev, int rows, int64_t pos0, cuda
     }
 }
 
-bool DraftModel::draft_block(int32_t anchor, int64_t pos0, int n_draft, int32_t* out_ids, float* out_conf,
+int repeat_draft(const int32_t* text, size_t n, int max_drafts, int32_t* out) {
+    const int32_t* end = text + n;
+    const int32_t* next = nullptr;
+    int same = kRepeatMatch - 1;
+    for (const int32_t* at = end - 1; at > text && same < kMaxRepeat; --at) {   // `at`: the token after the earlier place
+        int len = 0;
+        while (at - len > text && len < kMaxRepeat && at[-1 - len] == end[-1 - len]) ++len;
+        if (len > same) { same = len; next = at; }
+    }
+    if (!next) return 0;
+    const int k = std::min(max_drafts, same - 1);
+    for (int i = 0; i < k; ++i) out[i] = next + i < end ? next[i] : out[next + i - end];   // a short loop repeats its drafts
+    return k;
+}
+
+bool DraftModel::draft_block(int32_t anchor, int64_t pos0, int& n_drafts, int32_t* out_ids, float* out_conf,
                              cudaStream_t stream, std::string& err) {
+    const int n_draft = n_drafts;
     if (!active) { err = "draft model not loaded"; return false; }
     if (n_draft < 1 || n_draft > kMaxDrafts) { err = "draft_block: bad draft count"; return false; }
     try {
@@ -425,13 +461,13 @@ bool DraftModel::draft_block(int32_t anchor, int64_t pos0, int n_draft, int32_t*
             Layer& L = layers[l];
             bk::rms_norm_rows(x, L.in_norm, xn, kBlock, kHidden, kEps, stream);
             bk::native_quantize_q8_1(xn, xq, kHidden, kBlock, stream);
-            draft_q8_gemm(L.conv_a.dev, xq, dyn, kHidden, kDyn, kBlock, stream);
+            draft_q4_gemm(L.conv_a.dev, xq, dyn, kHidden, kDyn, kBlock, stream);
             draft_conv(xn, dyn, L.base_a, conv_y, kBlock, kHidden, kConvGroup, kConvTaps, 0, kBlock, stream);
 
             bk::native_quantize_q8_1(conv_y, xq, kHidden, kBlock, stream);
-            draft_q8_gemm(L.q.dev, xq, q, kHidden, qdim, kBlock, stream);
-            draft_q8_gemm(L.k.dev, xq, k, kHidden, kvdim, kBlock, stream);
-            draft_q8_gemm(L.v.dev, xq, v, kHidden, kvdim, kBlock, stream);
+            draft_q4_gemm(L.q.dev, xq, q, kHidden, qdim, kBlock, stream);
+            draft_q4_gemm(L.k.dev, xq, k, kHidden, kvdim, kBlock, stream);
+            draft_q4_gemm(L.v.dev, xq, v, kHidden, kvdim, kBlock, stream);
 
             draft_attn_prep(q, k, v, L.q_norm, L.k_norm, kBlock, kHeads, kKvHeads, pos3, pos0, L.ring_cap,
                             l != kLayers - 1, kTheta, kEps, qo, L.ring_k, L.ring_v, stream);
@@ -450,20 +486,20 @@ bool DraftModel::draft_block(int32_t anchor, int64_t pos0, int n_draft, int32_t*
                                      (int64_t) std::max(L.ring_cap, 1), attn, stream, true);
 
             bk::native_quantize_q8_1(attn, xq, qdim, kBlock, stream);
-            draft_q8_gemm(L.o.dev, xq, tmp, qdim, kHidden, kBlock, stream);
+            draft_q4_gemm(L.o.dev, xq, tmp, qdim, kHidden, kBlock, stream);
             draft_conv_add(tmp, dyn, L.base_a, x, kBlock, kHidden, kConvGroup, kConvTaps, 1, kBlock, stream);
 
             bk::rms_norm_rows(x, L.post_norm, xn, kBlock, kHidden, kEps, stream);
             bk::native_quantize_q8_1(xn, xq, kHidden, kBlock, stream);
-            draft_q8_gemm(L.conv_f.dev, xq, dyn, kHidden, kDyn, kBlock, stream);
+            draft_q4_gemm(L.conv_f.dev, xq, dyn, kHidden, kDyn, kBlock, stream);
             draft_conv(xn, dyn, L.base_f, conv_y, kBlock, kHidden, kConvGroup, kConvTaps, 0, kBlock, stream);
 
             bk::native_quantize_q8_1(conv_y, xq, kHidden, kBlock, stream);
-            draft_q8_gemm(L.gate.dev, xq, gate, kHidden, kFfn, kBlock, stream);
-            draft_q8_gemm(L.up.dev, xq, up, kHidden, kFfn, kBlock, stream);
+            draft_q4_gemm(L.gate.dev, xq, gate, kHidden, kFfn, kBlock, stream);
+            draft_q4_gemm(L.up.dev, xq, up, kHidden, kFfn, kBlock, stream);
             draft_swiglu(gate, up, h, (int64_t) kBlock * kFfn, stream);
             bk::native_quantize_q8_1(h, xq, kFfn, kBlock, stream);
-            draft_q8_gemm(L.down.dev, xq, tmp, kFfn, kHidden, kBlock, stream);
+            draft_q4_gemm(L.down.dev, xq, tmp, kFfn, kHidden, kBlock, stream);
             draft_conv_add(tmp, dyn, L.base_f, x, kBlock, kHidden, kConvGroup, kConvTaps, 1, kBlock, stream);
         }
 
@@ -472,11 +508,11 @@ bool DraftModel::draft_block(int32_t anchor, int64_t pos0, int n_draft, int32_t*
         if (g_dt.on) g_dt.layers += tmark2 - tmark;
         bk::rms_norm_rows(x + kHidden, norm_w, dnorm, n_draft, kHidden, kEps, stream);
         bk::native_quantize_q8_1(dnorm, xq, kHidden, n_draft, stream);
-        bk::native_mmvq(head_type, head_w, xq, dlogits, kHidden, kVocab, n_draft, stream);
-        draft_q8_gemm(hidden_proj.dev, xq, dsel, kHidden, kRank, n_draft, stream);
+        bk::native_mmvq(head_type, head_w, xq, dlogits, kHidden, kDraftVocab, n_draft, stream);
+        draft_q4_gemm(hidden_proj.dev, xq, dsel, kHidden, kRank, n_draft, stream);
         double tmark3 = g_dt.on ? dn_ms() : 0.0;
         if (g_dt.on) g_dt.head += tmark3 - tmark2;
-        bk::row_logprobs(dlogits, n_draft, kVocab, tok_dev + 1, kTopK, dlp, dlp_scratch, stream);
+        bk::row_logprobs(dlogits, n_draft, kDraftVocab, tok_dev + 1, kTopK, dlp, dlp_scratch, stream);
         double tmark4 = g_dt.on ? dn_ms() : 0.0;
         if (g_dt.on) g_dt.logprobs += tmark4 - tmark3;
         bk::candidate_path(dlp, bk::kLogprobStride, kTopK, dsel, pred_cb, succ_cb, kRank, tok_dev, n_draft, ids_dev,
@@ -499,6 +535,10 @@ bool DraftModel::draft_block(int32_t anchor, int64_t pos0, int n_draft, int32_t*
             out_ids[i] = ids_host[i];
             if (out_conf) out_conf[i] = conf_host[i];
         }
+        // A draft costs the target model one more row; keep those likely enough to be accepted.
+        float reach = 1;
+        n_drafts = 0;
+        while (n_drafts < n_draft && (reach *= conf_host[n_drafts]) >= min_reach) ++n_drafts;
         return true;
     } catch (const std::exception& e) {
         err = e.what();

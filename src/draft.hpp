@@ -7,6 +7,11 @@
 
 namespace nemo {
 
+// Drafts copied text: finds the longest end of `text` (kRepeatMatch to kMaxRepeat tokens) that also stands earlier in it
+// and drafts what followed there, one token less than matched. Returns the number of drafts, 0 without such a place.
+constexpr int kRepeatMatch = 5, kMaxRepeat = 8;
+int repeat_draft(const int32_t* text, size_t n, int max_drafts, int32_t* out);
+
 // DFlash2 block drafter for NemoChonk (Qwen3-like 5-layer model with 4-tap
 // grouped dynamic convolutions and a CandidateSelector linear-chain walk).
 class DraftModel {
@@ -18,7 +23,8 @@ public:
     static constexpr int kHidden = 3072;
     static constexpr int kFfn = 12288;
     static constexpr int kVocab = 262144;
-    static constexpr int kBlock = 16;
+    static constexpr int kDraftVocab = 65536;  // only these (the common ones) are drafted: a quarter of the head to read
+    static constexpr int kBlock = 8;    // the drafter was trained with 16; rows past the drafts cost more than they add
     static constexpr int kMaskToken = 999;
     static constexpr int kConvGroup = 16;
     static constexpr int kConvTaps = 4;
@@ -113,7 +119,7 @@ public:
     void destroy();
 
     // Loads the safetensors drafter; must be called after the target head and
-    // embedding table are available. Matrices are quantized to Q8_0.
+    // embedding table are available. Matrices are quantized to 4 bits.
     bool load(const std::string& dir, const uint16_t* target_embed, const void* target_head, int target_head_type,
               int context, int max_rows, cudaStream_t stream, std::string& err);
 
@@ -125,8 +131,11 @@ public:
     bool commit_taps(const float* taps_dev, int rows, int64_t pos0, cudaStream_t stream, std::string& err);
 
     // Runs one 16-row draft block for `anchor` at position pos0 and returns
-    // `n_draft` (<= kMaxDrafts) selected draft token ids plus confidences.
-    bool draft_block(int32_t anchor, int64_t pos0, int n_draft, int32_t* out_ids, float* out_conf,
+    // up to `n_drafts` (<= kMaxDrafts) selected draft token ids plus confidences.
+    // `n_drafts` becomes the number worth verifying: those reached with a
+    // probability of at least `min_reach`.
+    float min_reach = 0.35f;
+    bool draft_block(int32_t anchor, int64_t pos0, int& n_drafts, int32_t* out_ids, float* out_conf,
                      cudaStream_t stream, std::string& err);
 
 
