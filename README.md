@@ -76,7 +76,7 @@ temp 0, median of 5 runs)*:
 | **geomean all** | **3654.94** | **452.68** |
 
 > [!NOTE]
-> `nemo-bench` long answers may repeat and favor drafting, so do treat these values
+> `nemo-bench` long answers may repeat and favor drafting, so treat these values
 > as peak performance.
 
 Realistic speed in a conversation (262144 ctx, 8 turns):
